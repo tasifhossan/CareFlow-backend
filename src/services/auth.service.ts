@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import { prisma } from '../lib/prisma';
 import { comparePassword, hashPassword, hashToken } from '../lib/hash';
 import { signAccessToken, signRefreshToken, verifyRefreshToken } from '../lib/jwt';
@@ -17,13 +17,14 @@ export const registerUser = async (input: RegisterInput) => {
   const hashedPassword = await hashPassword(input.password);
 
   try {
+    // Staff/admin accounts are created through authenticated endpoints, never through public register.
     const user = await prisma.user.create({
       data: {
         organizationId: input.organizationId,
         email: input.email.toLowerCase().trim(),
         passwordHash: hashedPassword,
         name: input.name.trim(),
-        role: input.role,
+        role: Role.PATIENT,
       },
     });
 
