@@ -18,6 +18,7 @@ router.post('/login', login);
 router.post('/refresh', refresh);
 router.post('/logout', logout);
 router.get('/me', authenticate, getMe);
+// Temporary RBAC verification route - remove once real protected routes use authorize()
 router.get('/admin-only', authenticate, authorize(Role.SUPER_ADMIN, Role.ORG_ADMIN), getAdminOnly);
 
 export default router;
