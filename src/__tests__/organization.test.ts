@@ -5,13 +5,27 @@ import healthRouter from '../routes/health.routes';
 import authRouter from '../routes/auth.routes';
 import organizationRouter from '../routes/organization.routes';
 import { errorHandler } from '../middleware/errorHandler';
-import { prisma } from '../lib/prisma';
 import { hashPassword } from '../lib/hash';
 
-// Mock Prisma client
+// Mock transaction client
+const mockTx = {
+  organization: {
+    create: jest.fn(),
+  },
+  user: {
+    create: jest.fn(),
+  },
+};
+
+// Mock Prisma client with $transaction executing callback against mocked client
 jest.mock('../lib/prisma', () => ({
   prisma: {
-    $transaction: jest.fn(),
+    $transaction: jest.fn(async (callback) => {
+      if (typeof callback === 'function') {
+        return callback(mockTx);
+      }
+      return Promise.all(callback);
+    }),
   },
 }));
 
@@ -32,37 +46,30 @@ describe('Organization Onboarding Tests', () => {
     adminPassword: 'Password123!',
   };
 
+  const mockOrgId = 'org-cuid-999';
+  const mockAdminId = 'user-cuid-888';
+
   beforeEach(() => {
     jest.clearAllMocks();
   });
 
   describe('POST /api/organizations/onboard', () => {
-    it('should onboard organization and create first ORG_ADMIN (201)', async () => {
-      const mockOrgId = 'org-cuid-999';
-      const mockAdminId = 'user-cuid-888';
+    it('successful onboarding returns 201 with organization and admin, and contains no passwordHash', async () => {
       const hashedPassword = await hashPassword(validPayload.adminPassword);
 
-      (prisma.$transaction as jest.Mock).mockImplementation(async (callback) => {
-        const txMock = {
-          organization: {
-            create: jest.fn().mockResolvedValue({
-              id: mockOrgId,
-              name: validPayload.organizationName,
-              slug: validPayload.slug,
-            }),
-          },
-          user: {
-            create: jest.fn().mockResolvedValue({
-              id: mockAdminId,
-              organizationId: mockOrgId,
-              email: validPayload.adminEmail.toLowerCase(),
-              passwordHash: hashedPassword,
-              name: validPayload.adminName,
-              role: Role.ORG_ADMIN,
-            }),
-          },
-        };
-        return callback(txMock);
+      mockTx.organization.create.mockResolvedValue({
+        id: mockOrgId,
+        name: validPayload.organizationName,
+        slug: validPayload.slug,
+      });
+
+      mockTx.user.create.mockResolvedValue({
+        id: mockAdminId,
+        organizationId: mockOrgId,
+        email: validPayload.adminEmail.toLowerCase(),
+        passwordHash: hashedPassword,
+        name: validPayload.adminName,
+        role: Role.ORG_ADMIN,
       });
 
       const response = await request(app).post('/api/organizations/onboard').send(validPayload);
@@ -82,16 +89,47 @@ describe('Organization Onboarding Tests', () => {
         },
       });
       expect(response.body).not.toHaveProperty('admin.passwordHash');
+      expect(response.body).not.toHaveProperty('passwordHash');
     });
 
-    it('should return 409 Conflict when organization slug already exists', async () => {
+    it('the created admin has role ORG_ADMIN and the organizationId of the new organization', async () => {
+      const hashedPassword = await hashPassword(validPayload.adminPassword);
+
+      mockTx.organization.create.mockResolvedValue({
+        id: mockOrgId,
+        name: validPayload.organizationName,
+        slug: validPayload.slug,
+      });
+
+      mockTx.user.create.mockResolvedValue({
+        id: mockAdminId,
+        organizationId: mockOrgId,
+        email: validPayload.adminEmail.toLowerCase(),
+        passwordHash: hashedPassword,
+        name: validPayload.adminName,
+        role: Role.ORG_ADMIN,
+      });
+
+      const response = await request(app).post('/api/organizations/onboard').send(validPayload);
+
+      expect(response.status).toBe(201);
+      expect(mockTx.user.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: mockOrgId,
+          role: Role.ORG_ADMIN,
+        }),
+      });
+      expect(response.body.admin.role).toBe(Role.ORG_ADMIN);
+    });
+
+    it('duplicate slug returns 409 SLUG_EXISTS', async () => {
       const p2002Error = new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
         code: 'P2002',
         clientVersion: '5.22.0',
         meta: { target: ['slug'] },
       });
 
-      (prisma.$transaction as jest.Mock).mockRejectedValue(p2002Error);
+      mockTx.organization.create.mockRejectedValue(p2002Error);
 
       const response = await request(app).post('/api/organizations/onboard').send(validPayload);
 
@@ -102,28 +140,65 @@ describe('Organization Onboarding Tests', () => {
       });
     });
 
-    it('should return 400 Bad Request when slug is invalid (contains uppercase or special chars)', async () => {
+    it('invalid slug (uppercase, spaces, too short) returns 400', async () => {
+      // Slug with uppercase
+      const resUppercase = await request(app)
+        .post('/api/organizations/onboard')
+        .send({
+          ...validPayload,
+          slug: 'CITY-GENERAL',
+        });
+      expect(resUppercase.status).toBe(400);
+      expect(resUppercase.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+
+      // Slug with spaces
+      const resSpaces = await request(app)
+        .post('/api/organizations/onboard')
+        .send({
+          ...validPayload,
+          slug: 'city general',
+        });
+      expect(resSpaces.status).toBe(400);
+      expect(resSpaces.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+
+      // Slug too short (< 3 chars)
+      const resTooShort = await request(app)
+        .post('/api/organizations/onboard')
+        .send({
+          ...validPayload,
+          slug: 'cg',
+        });
+      expect(resTooShort.status).toBe(400);
+      expect(resTooShort.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+    });
+
+    it('a body with an extra field such as role returns 400', async () => {
       const response = await request(app)
         .post('/api/organizations/onboard')
         .send({
           ...validPayload,
-          slug: 'Invalid_Slug!',
+          role: 'SUPER_ADMIN',
         });
 
       expect(response.status).toBe(400);
       expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
 
-    it('should return 400 Bad Request when extra unknown fields are supplied (.strict())', async () => {
-      const response = await request(app)
-        .post('/api/organizations/onboard')
-        .send({
-          ...validPayload,
-          extraField: 'not-allowed',
-        });
+    it('if user creation fails inside the transaction, the error propagates and no success response is sent', async () => {
+      mockTx.organization.create.mockResolvedValue({
+        id: mockOrgId,
+        name: validPayload.organizationName,
+        slug: validPayload.slug,
+      });
 
-      expect(response.status).toBe(400);
-      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+      mockTx.user.create.mockRejectedValue(new Error('User creation database failure'));
+
+      const response = await request(app).post('/api/organizations/onboard').send(validPayload);
+
+      expect(response.status).toBe(500);
+      expect(response.body).not.toHaveProperty('organization');
+      expect(response.body).not.toHaveProperty('admin');
+      expect(response.body.error).toHaveProperty('code', 'INTERNAL_SERVER_ERROR');
     });
   });
 });
