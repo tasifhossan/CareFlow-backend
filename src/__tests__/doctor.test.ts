@@ -77,9 +77,12 @@ app.use(errorHandler);
 
 describe('Doctor CRUD Tests', () => {
   const orgId = 'org-cuid-100';
+  const otherOrgId = 'org-cuid-999';
   const adminId = 'user-admin-1';
   const doctorUserId = 'user-doctor-2';
-  const patientId = 'user-patient-3';
+  const receptionistId = 'user-receptionist-3';
+  const staffId = 'user-staff-4';
+  const patientId = 'user-patient-5';
 
   const adminToken = signAccessToken({
     userId: adminId,
@@ -93,10 +96,28 @@ describe('Doctor CRUD Tests', () => {
     role: Role.DOCTOR,
   });
 
+  const receptionistToken = signAccessToken({
+    userId: receptionistId,
+    organizationId: orgId,
+    role: Role.RECEPTIONIST,
+  });
+
+  const staffToken = signAccessToken({
+    userId: staffId,
+    organizationId: orgId,
+    role: Role.STAFF,
+  });
+
   const patientToken = signAccessToken({
     userId: patientId,
     organizationId: orgId,
     role: Role.PATIENT,
+  });
+
+  const otherOrgAdminToken = signAccessToken({
+    userId: 'user-other-admin',
+    organizationId: otherOrgId,
+    role: Role.ORG_ADMIN,
   });
 
   const validDoctorPayload = {
@@ -215,6 +236,46 @@ describe('Doctor CRUD Tests', () => {
       });
     });
 
+    it('should succeed with 201 even when logAudit fails during creation', async () => {
+      const mockDept = { id: 'dept-cuid-1', organizationId: orgId, name: 'Diagnostics' };
+      const mockCreatedUser = {
+        id: 'user-cuid-audit-fail',
+        organizationId: orgId,
+        email: 'auditfail@careflow.com',
+        name: 'Dr. Audit Fail',
+        role: Role.DOCTOR,
+      };
+      const mockCreatedDoctor = {
+        id: 'doc-cuid-audit-fail',
+        userId: mockCreatedUser.id,
+        organizationId: orgId,
+        departmentId: 'dept-cuid-1',
+        specialization: 'Neurology',
+        user: {
+          id: mockCreatedUser.id,
+          name: mockCreatedUser.name,
+          email: mockCreatedUser.email,
+          role: Role.DOCTOR,
+        },
+        department: { id: mockDept.id, name: mockDept.name },
+      };
+
+      mockTx.department.findFirst.mockResolvedValue(mockDept);
+      mockTx.user.create.mockResolvedValue(mockCreatedUser);
+      mockTx.doctor.create.mockResolvedValue(mockCreatedDoctor);
+      (prisma.auditLog.create as jest.Mock).mockRejectedValue(new Error('Audit DB failure'));
+      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      const response = await request(app)
+        .post('/api/doctors')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ ...validDoctorPayload, email: 'auditfail@careflow.com' });
+
+      expect(response.status).toBe(201);
+      expect(response.body.id).toBe('doc-cuid-audit-fail');
+      consoleSpy.mockRestore();
+    });
+
     it('should return 403 Forbidden when DOCTOR tries to create a doctor', async () => {
       const response = await request(app)
         .post('/api/doctors')
@@ -222,6 +283,25 @@ describe('Doctor CRUD Tests', () => {
         .send(validDoctorPayload);
 
       expect(response.status).toBe(403);
+    });
+
+    it('should return 403 Forbidden when RECEPTIONIST tries to create a doctor', async () => {
+      const response = await request(app)
+        .post('/api/doctors')
+        .set('Authorization', `Bearer ${receptionistToken}`)
+        .send(validDoctorPayload);
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should reject extra fields like organizationId in body (.strict()) with 400', async () => {
+      const response = await request(app)
+        .post('/api/doctors')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ ...validDoctorPayload, organizationId: otherOrgId });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
 
     it('should return 400 VALIDATION_ERROR when password length is invalid', async () => {
@@ -292,6 +372,18 @@ describe('Doctor CRUD Tests', () => {
           },
         },
       });
+    });
+
+    it('should allow RECEPTIONIST and STAFF to list doctors (200)', async () => {
+      (prisma.doctor.count as jest.Mock).mockResolvedValue(0);
+      (prisma.doctor.findMany as jest.Mock).mockResolvedValue([]);
+
+      for (const token of [receptionistToken, staffToken]) {
+        const response = await request(app)
+          .get('/api/doctors')
+          .set('Authorization', `Bearer ${token}`);
+        expect(response.status).toBe(200);
+      }
     });
 
     it('should return 403 Forbidden for PATIENT role', async () => {
@@ -436,6 +528,25 @@ describe('Doctor CRUD Tests', () => {
 
       expect(response.status).toBe(403);
     });
+
+    it('should return 403 when RECEPTIONIST tries to update a doctor profile', async () => {
+      const response = await request(app)
+        .patch('/api/doctors/doc-1')
+        .set('Authorization', `Bearer ${receptionistToken}`)
+        .send({ specialization: 'Neurology' });
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should reject extra fields like organizationId in PATCH body (.strict()) with 400', async () => {
+      const response = await request(app)
+        .patch('/api/doctors/doc-1')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ specialization: 'Neurology', organizationId: otherOrgId });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+    });
   });
 
   describe('DELETE /api/doctors/:id', () => {
@@ -496,6 +607,27 @@ describe('Doctor CRUD Tests', () => {
         .set('Authorization', `Bearer ${doctorToken}`);
 
       expect(response.status).toBe(403);
+    });
+
+    it('should return 403 when RECEPTIONIST tries to delete a doctor', async () => {
+      const response = await request(app)
+        .delete('/api/doctors/doc-1')
+        .set('Authorization', `Bearer ${receptionistToken}`);
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should return 404 when org B admin tries to delete org A doctor (cross-tenant)', async () => {
+      (prisma.doctor.findFirst as jest.Mock).mockResolvedValue(null);
+
+      const response = await request(app)
+        .delete('/api/doctors/doc-1')
+        .set('Authorization', `Bearer ${otherOrgAdminToken}`);
+
+      expect(response.status).toBe(404);
+      expect(prisma.doctor.findFirst).toHaveBeenCalledWith({
+        where: { id: 'doc-1', organizationId: otherOrgId },
+      });
     });
   });
 });

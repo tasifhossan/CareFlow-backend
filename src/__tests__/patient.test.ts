@@ -183,6 +183,33 @@ describe('Patient CRUD Tests', () => {
       expect(res.body.id).toBe('patient-2');
     });
 
+    it('should succeed with 201 even when logAudit fails during creation', async () => {
+      const mockCreated = {
+        id: 'patient-audit-fail',
+        userId: null,
+        organizationId: orgId,
+        fullName: 'Audit Fail Patient',
+        dateOfBirth: new Date('1990-01-01'),
+        phone: '+1112223334',
+        bloodGroup: null,
+        createdAt: new Date(),
+        user: null,
+      };
+
+      (prisma.patient.create as jest.Mock).mockResolvedValue(mockCreated);
+      (prisma.auditLog.create as jest.Mock).mockRejectedValue(new Error('Audit DB down'));
+      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      const res = await request(app)
+        .post('/api/patients')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send(validPatientPayload);
+
+      expect(res.status).toBe(201);
+      expect(res.body.id).toBe('patient-audit-fail');
+      consoleSpy.mockRestore();
+    });
+
     it('should reject future date of birth with 400', async () => {
       const futureDate = new Date();
       futureDate.setFullYear(futureDate.getFullYear() + 2);
@@ -585,6 +612,16 @@ describe('Patient CRUD Tests', () => {
         .patch('/api/patients/patient-1')
         .set('Authorization', `Bearer ${adminToken}`)
         .send({ dateOfBirth: futureDate.toISOString().split('T')[0] });
+
+      expect(res.status).toBe(400);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('should reject extra fields like organizationId in PATCH body (.strict()) with 400', async () => {
+      const res = await request(app)
+        .patch('/api/patients/patient-1')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ fullName: 'New Name', organizationId: otherOrgId });
 
       expect(res.status).toBe(400);
       expect(res.body.error.code).toBe('VALIDATION_ERROR');

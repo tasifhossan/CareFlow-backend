@@ -45,7 +45,9 @@ describe('Department CRUD & Shared Helpers Tests', () => {
   const otherOrgId = 'org-cuid-999';
   const adminId = 'user-admin-1';
   const doctorId = 'user-doctor-2';
-  const patientId = 'user-patient-3';
+  const receptionistId = 'user-receptionist-3';
+  const staffId = 'user-staff-4';
+  const patientId = 'user-patient-5';
 
   const adminToken = signAccessToken({
     userId: adminId,
@@ -59,10 +61,28 @@ describe('Department CRUD & Shared Helpers Tests', () => {
     role: Role.DOCTOR,
   });
 
+  const receptionistToken = signAccessToken({
+    userId: receptionistId,
+    organizationId: orgId,
+    role: Role.RECEPTIONIST,
+  });
+
+  const staffToken = signAccessToken({
+    userId: staffId,
+    organizationId: orgId,
+    role: Role.STAFF,
+  });
+
   const patientToken = signAccessToken({
     userId: patientId,
     organizationId: orgId,
     role: Role.PATIENT,
+  });
+
+  const otherOrgAdminToken = signAccessToken({
+    userId: 'user-other-admin',
+    organizationId: otherOrgId,
+    role: Role.ORG_ADMIN,
   });
 
   beforeEach(() => {
@@ -153,10 +173,43 @@ describe('Department CRUD & Shared Helpers Tests', () => {
       });
     });
 
+    it('should succeed with 201 even when logAudit fails during creation', async () => {
+      const mockDept = {
+        id: 'dept-audit-fail',
+        organizationId: orgId,
+        name: 'Radiology',
+        createdAt: new Date(),
+      };
+
+      (prisma.department.create as jest.Mock).mockResolvedValue(mockDept);
+      (prisma.auditLog.create as jest.Mock).mockRejectedValue(new Error('Audit DB down'));
+      const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+
+      const response = await request(app)
+        .post('/api/departments')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'Radiology' });
+
+      expect(response.status).toBe(201);
+      expect(response.body).toEqual(
+        expect.objectContaining({ id: 'dept-audit-fail', name: 'Radiology' })
+      );
+      consoleSpy.mockRestore();
+    });
+
     it('should return 403 Forbidden when DOCTOR tries to create department', async () => {
       const response = await request(app)
         .post('/api/departments')
         .set('Authorization', `Bearer ${doctorToken}`)
+        .send({ name: 'Neurology' });
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should return 403 Forbidden when RECEPTIONIST tries to create department', async () => {
+      const response = await request(app)
+        .post('/api/departments')
+        .set('Authorization', `Bearer ${receptionistToken}`)
         .send({ name: 'Neurology' });
 
       expect(response.status).toBe(403);
@@ -212,6 +265,18 @@ describe('Department CRUD & Shared Helpers Tests', () => {
         take: 10,
         orderBy: { createdAt: 'desc' },
       });
+    });
+
+    it('should allow RECEPTIONIST and STAFF to list departments (200)', async () => {
+      (prisma.department.count as jest.Mock).mockResolvedValue(0);
+      (prisma.department.findMany as jest.Mock).mockResolvedValue([]);
+
+      for (const token of [receptionistToken, staffToken]) {
+        const response = await request(app)
+          .get('/api/departments')
+          .set('Authorization', `Bearer ${token}`);
+        expect(response.status).toBe(200);
+      }
     });
 
     it('should return 403 Forbidden for PATIENT role', async () => {
@@ -332,6 +397,25 @@ describe('Department CRUD & Shared Helpers Tests', () => {
 
       expect(response.status).toBe(403);
     });
+
+    it('should return 403 when RECEPTIONIST tries to rename department', async () => {
+      const response = await request(app)
+        .patch('/api/departments/dept-1')
+        .set('Authorization', `Bearer ${receptionistToken}`)
+        .send({ name: 'Renamed' });
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should reject extra fields like organizationId in PATCH body (.strict()) with 400', async () => {
+      const response = await request(app)
+        .patch('/api/departments/dept-1')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ name: 'Renamed', organizationId: otherOrgId });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+    });
   });
 
   describe('DELETE /api/departments/:id', () => {
@@ -386,6 +470,27 @@ describe('Department CRUD & Shared Helpers Tests', () => {
         .set('Authorization', `Bearer ${doctorToken}`);
 
       expect(response.status).toBe(403);
+    });
+
+    it('should return 403 when RECEPTIONIST tries to delete department', async () => {
+      const response = await request(app)
+        .delete('/api/departments/dept-1')
+        .set('Authorization', `Bearer ${receptionistToken}`);
+
+      expect(response.status).toBe(403);
+    });
+
+    it('should return 404 when org B admin tries to delete org A department (cross-tenant)', async () => {
+      (prisma.department.findFirst as jest.Mock).mockResolvedValue(null);
+
+      const response = await request(app)
+        .delete('/api/departments/dept-1')
+        .set('Authorization', `Bearer ${otherOrgAdminToken}`);
+
+      expect(response.status).toBe(404);
+      expect(prisma.department.findFirst).toHaveBeenCalledWith({
+        where: { id: 'dept-1', organizationId: otherOrgId },
+      });
     });
   });
 });
