@@ -97,6 +97,7 @@ model Department {
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   doctors      Doctor[]
 
+  @@unique([organizationId, name])
   @@index([organizationId])
 }
 
