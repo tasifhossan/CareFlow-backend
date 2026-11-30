@@ -1,6 +1,6 @@
 import request from 'supertest';
 import express, { Express } from 'express';
-import { Prisma } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import healthRouter from '../routes/health.routes';
 import authRouter from '../routes/auth.routes';
 import { errorHandler } from '../middleware/errorHandler';
@@ -45,7 +45,7 @@ describe('Authentication Flow Integration Tests', () => {
   });
 
   describe('POST /api/auth/register', () => {
-    it('should register a new user successfully (201)', async () => {
+    it('should register a new user successfully with PATIENT role (201)', async () => {
       (prisma.organization.findUnique as jest.Mock).mockResolvedValue({
         id: mockOrgId,
         name: 'CareFlow Hospital',
@@ -58,8 +58,8 @@ describe('Authentication Flow Integration Tests', () => {
         organizationId: mockOrgId,
         email: mockEmail,
         passwordHash: hashedPassword,
-        name: 'Dr. Sarah',
-        role: 'DOCTOR',
+        name: 'Jane Doe',
+        role: Role.PATIENT,
         createdAt: new Date(),
         updatedAt: new Date(),
       });
@@ -68,15 +68,23 @@ describe('Authentication Flow Integration Tests', () => {
         organizationId: mockOrgId,
         email: mockEmail,
         password: rawPassword,
-        name: 'Dr. Sarah',
-        role: 'DOCTOR',
+        name: 'Jane Doe',
       });
 
       expect(response.status).toBe(201);
       expect(response.body).toHaveProperty('message', 'User registered successfully');
       expect(response.body.user).toHaveProperty('id', mockUserId);
       expect(response.body.user).toHaveProperty('email', mockEmail);
+      expect(response.body.user).toHaveProperty('role', Role.PATIENT);
       expect(response.body.user).not.toHaveProperty('passwordHash');
+
+      expect(prisma.user.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: mockOrgId,
+          email: mockEmail,
+          role: Role.PATIENT,
+        }),
+      });
     });
 
     it('should return 409 Conflict for duplicate email in the same organization', async () => {
@@ -96,8 +104,7 @@ describe('Authentication Flow Integration Tests', () => {
         organizationId: mockOrgId,
         email: mockEmail,
         password: rawPassword,
-        name: 'Dr. Sarah',
-        role: 'DOCTOR',
+        name: 'Jane Doe',
       });
 
       expect(response.status).toBe(409);
@@ -105,6 +112,32 @@ describe('Authentication Flow Integration Tests', () => {
         message: 'User with this email already exists in this organization',
         code: 'EMAIL_EXISTS',
       });
+    });
+
+    it('should reject registration with 400 when role is provided in request body', async () => {
+      const response = await request(app).post('/api/auth/register').send({
+        organizationId: mockOrgId,
+        email: mockEmail,
+        password: rawPassword,
+        name: 'Jane Doe',
+        role: 'SUPER_ADMIN',
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+    });
+
+    it('should reject registration with 400 when password exceeds 72 characters', async () => {
+      const longPassword = 'a'.repeat(73);
+      const response = await request(app).post('/api/auth/register').send({
+        organizationId: mockOrgId,
+        email: mockEmail,
+        password: longPassword,
+        name: 'Jane Doe',
+      });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
   });
 

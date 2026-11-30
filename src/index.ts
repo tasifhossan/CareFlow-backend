@@ -3,6 +3,10 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import healthRouter from './routes/health.routes';
 import authRouter from './routes/auth.routes';
+import organizationRouter from './routes/organization.routes';
+import departmentRouter from './routes/department.routes';
+import doctorRouter from './routes/doctor.routes';
+import patientRouter from './routes/patient.routes';
 import { errorHandler } from './middleware/errorHandler';
 
 dotenv.config();
@@ -15,6 +19,10 @@ app.use(express.json());
 
 app.use('/', healthRouter);
 app.use('/api/auth', authRouter);
+app.use('/api/organizations', organizationRouter);
+app.use('/api/departments', departmentRouter);
+app.use('/api/doctors', doctorRouter);
+app.use('/api/patients', patientRouter);
 
 app.use(errorHandler);
 
