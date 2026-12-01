@@ -3,7 +3,7 @@ import { prisma } from './prisma';
 
 export interface AuditLogParams {
   organizationId: string;
-  userId: string;
+  userId?: string | null;
   action: string;
   resourceType: string;
   resourceId: string;
@@ -15,7 +15,7 @@ export const logAudit = async (params: AuditLogParams): Promise<void> => {
     await prisma.auditLog.create({
       data: {
         organizationId: params.organizationId,
-        userId: params.userId,
+        userId: params.userId ?? null,
         action: params.action,
         resourceType: params.resourceType,
         resourceId: params.resourceId,

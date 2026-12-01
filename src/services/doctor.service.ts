@@ -326,6 +326,10 @@ export const deleteDoctor = async (params: DeleteDoctorParams): Promise<void> =>
   }
 
   await prisma.$transaction(async (tx) => {
+    await tx.refreshToken.deleteMany({
+      where: { userId: existingDoctor.userId },
+    });
+
     await tx.doctor.delete({
       where: { id: existingDoctor.id },
     });
