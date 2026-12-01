@@ -20,6 +20,9 @@ const mockTx = {
     update: jest.fn(),
     delete: jest.fn(),
   },
+  refreshToken: {
+    deleteMany: jest.fn(),
+  },
   doctor: {
     create: jest.fn(),
     findFirst: jest.fn(),
@@ -559,6 +562,7 @@ describe('Doctor CRUD Tests', () => {
 
       (prisma.doctor.findFirst as jest.Mock).mockResolvedValue(existingDoctor);
       (prisma.appointment.count as jest.Mock).mockResolvedValue(0);
+      mockTx.refreshToken.deleteMany.mockResolvedValue({ count: 1 });
       mockTx.doctor.delete.mockResolvedValue(existingDoctor);
       mockTx.user.delete.mockResolvedValue({ id: 'user-1' });
       (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
@@ -568,9 +572,51 @@ describe('Doctor CRUD Tests', () => {
         .set('Authorization', `Bearer ${adminToken}`);
 
       expect(response.status).toBe(204);
+      expect(mockTx.refreshToken.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user-1' } });
       expect(mockTx.doctor.delete).toHaveBeenCalledWith({ where: { id: 'doc-1' } });
       expect(mockTx.user.delete).toHaveBeenCalledWith({ where: { id: 'user-1' } });
       expect(prisma.auditLog.create).toHaveBeenCalled();
+    });
+
+    it('regression: should clean up refresh tokens before deleting user and preserve AuditLog via nullable SetNull FK', async () => {
+      const existingDoctor = {
+        id: 'doc-fk-1',
+        userId: 'user-fk-1',
+        organizationId: orgId,
+      };
+
+      const callOrder: string[] = [];
+      (prisma.doctor.findFirst as jest.Mock).mockResolvedValue(existingDoctor);
+      (prisma.appointment.count as jest.Mock).mockResolvedValue(0);
+      mockTx.refreshToken.deleteMany.mockImplementation(async () => {
+        callOrder.push('refreshToken.deleteMany');
+        return { count: 2 };
+      });
+      mockTx.doctor.delete.mockImplementation(async () => {
+        callOrder.push('doctor.delete');
+        return existingDoctor;
+      });
+      mockTx.user.delete.mockImplementation(async () => {
+        callOrder.push('user.delete');
+        return { id: 'user-fk-1' };
+      });
+      (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+      const response = await request(app)
+        .delete('/api/doctors/doc-fk-1')
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(response.status).toBe(204);
+      expect(callOrder).toEqual(['refreshToken.deleteMany', 'doctor.delete', 'user.delete']);
+
+      // Verify schema FK rules so AuditLog history survives user deletion without FK violations
+      const auditLogModel = Prisma.dmmf.datamodel.models.find((m) => m.name === 'AuditLog');
+      const userIdField = auditLogModel?.fields.find((f) => f.name === 'userId');
+      const userRelationField = auditLogModel?.fields.find((f) => f.name === 'user');
+
+      expect(userIdField?.isRequired).toBe(false);
+      expect(userRelationField?.isRequired).toBe(false);
+      expect(userRelationField?.relationOnDelete).toBe('SetNull');
     });
 
     it('should return 409 DOCTOR_HAS_APPOINTMENTS if appointments reference the doctor', async () => {

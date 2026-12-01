@@ -179,7 +179,7 @@ model MedicalDocument {
 model AuditLog {
   id             String   @id @default(cuid())
   organizationId String
-  userId         String
+  userId         String?
   action         String
   resourceType   String
   resourceId     String
@@ -187,7 +187,7 @@ model AuditLog {
   createdAt      DateTime @default(now())
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  user         User         @relation(fields: [userId], references: [id])
+  user         User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
 
   @@index([organizationId])
   @@index([userId])
