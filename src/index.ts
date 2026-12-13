@@ -6,6 +6,7 @@ import authRouter from './routes/auth.routes';
 import organizationRouter from './routes/organization.routes';
 import departmentRouter from './routes/department.routes';
 import doctorRouter from './routes/doctor.routes';
+import scheduleRouter from './routes/schedule.routes';
 import patientRouter from './routes/patient.routes';
 import { errorHandler } from './middleware/errorHandler';
 
@@ -22,6 +23,7 @@ app.use('/api/auth', authRouter);
 app.use('/api/organizations', organizationRouter);
 app.use('/api/departments', departmentRouter);
 app.use('/api/doctors', doctorRouter);
+app.use('/api/doctors', scheduleRouter);
 app.use('/api/patients', patientRouter);
 
 app.use(errorHandler);
