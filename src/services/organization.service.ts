@@ -16,6 +16,7 @@ export const onboardOrganization = async (input: OnboardOrganizationInput) => {
         data: {
           name: input.organizationName.trim(),
           slug: normalizedSlug,
+          ...(input.timezone ? { timezone: input.timezone } : {}),
         },
       });
 
@@ -34,6 +35,7 @@ export const onboardOrganization = async (input: OnboardOrganizationInput) => {
           id: organization.id,
           name: organization.name,
           slug: organization.slug,
+          timezone: organization.timezone,
         },
         admin: {
           id: admin.id,

@@ -172,6 +172,50 @@ describe('Organization Onboarding Tests', () => {
       expect(resTooShort.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
 
+    it('accepts a valid optional IANA timezone and passes it to organization creation', async () => {
+      const hashedPassword = await hashPassword(validPayload.adminPassword);
+
+      mockTx.organization.create.mockResolvedValue({
+        id: mockOrgId,
+        name: validPayload.organizationName,
+        slug: validPayload.slug,
+        timezone: 'America/New_York',
+      });
+
+      mockTx.user.create.mockResolvedValue({
+        id: mockAdminId,
+        organizationId: mockOrgId,
+        email: validPayload.adminEmail.toLowerCase(),
+        passwordHash: hashedPassword,
+        name: validPayload.adminName,
+        role: Role.ORG_ADMIN,
+      });
+
+      const response = await request(app)
+        .post('/api/organizations/onboard')
+        .send({ ...validPayload, timezone: 'America/New_York' });
+
+      expect(response.status).toBe(201);
+      expect(mockTx.organization.create).toHaveBeenCalledWith({
+        data: {
+          name: validPayload.organizationName,
+          slug: validPayload.slug,
+          timezone: 'America/New_York',
+        },
+      });
+      expect(response.body.organization.timezone).toBe('America/New_York');
+    });
+
+    it('rejects an invalid IANA timezone with 400 VALIDATION_ERROR', async () => {
+      const response = await request(app)
+        .post('/api/organizations/onboard')
+        .send({ ...validPayload, timezone: 'Mars/Olympus_Mons' });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+      expect(mockTx.organization.create).not.toHaveBeenCalled();
+    });
+
     it('a body with an extra field such as role returns 400', async () => {
       const response = await request(app)
         .post('/api/organizations/onboard')
