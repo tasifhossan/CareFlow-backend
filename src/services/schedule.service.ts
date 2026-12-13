@@ -1,6 +1,8 @@
-import { Prisma } from '@prisma/client';
+import { AppointmentStatus, Prisma } from '@prisma/client';
+import { DateTime } from 'luxon';
 import { prisma } from '../lib/prisma';
 import { logAudit } from '../lib/audit';
+import { computeAvailableSlots } from '../lib/availability';
 import { buildPaginatedResponse, PaginatedResponse } from '../lib/pagination';
 import { AppError } from '../middleware/errorHandler';
 
@@ -46,6 +48,15 @@ export interface DeleteTimeOffParams {
   userId: string;
   doctorId: string;
   timeOffId: string;
+}
+
+export interface GetDoctorAvailabilityParams {
+  organizationId: string;
+  doctorId: string;
+  date: string;
+  durationMinutes: number;
+  slotMinutes: number;
+  now?: Date;
 }
 
 const ensureDoctorInOrg = async (doctorId: string, organizationId: string) => {
@@ -216,4 +227,102 @@ export const deleteDoctorTimeOff = async (params: DeleteTimeOffParams): Promise<
       doctorId: params.doctorId,
     },
   });
+};
+
+export const getDoctorAvailability = async (params: GetDoctorAvailabilityParams) => {
+  const doctor = await prisma.doctor.findFirst({
+    where: {
+      id: params.doctorId,
+      organizationId: params.organizationId,
+    },
+    select: {
+      id: true,
+      organization: {
+        select: {
+          timezone: true,
+        },
+      },
+    },
+  });
+
+  if (!doctor) {
+    throw new AppError('Doctor not found', 404, 'NOT_FOUND');
+  }
+
+  const timezone = doctor.organization.timezone;
+  const nowDate = params.now ?? new Date();
+  const todayLocal = DateTime.fromJSDate(nowDate, { zone: timezone }).startOf('day');
+  const requestedDateLocal = DateTime.fromFormat(params.date, 'yyyy-MM-dd', {
+    zone: timezone,
+  }).startOf('day');
+
+  if (!requestedDateLocal.isValid) {
+    throw new AppError('Invalid date', 400, 'VALIDATION_ERROR');
+  }
+
+  if (requestedDateLocal < todayLocal) {
+    throw new AppError('date cannot be in the past', 400, 'VALIDATION_ERROR');
+  }
+
+  const maxDateLocal = todayLocal.plus({ days: 90 });
+  if (requestedDateLocal > maxDateLocal) {
+    throw new AppError('date cannot be more than 90 days in the future', 400, 'VALIDATION_ERROR');
+  }
+
+  const dayOfWeek = requestedDateLocal.weekday % 7;
+  const dayStartUtc = requestedDateLocal.toUTC().toJSDate();
+  const dayEndUtc = requestedDateLocal.plus({ days: 1 }).toUTC().toJSDate();
+
+  const [workingHours, timeOff, appointments] = await Promise.all([
+    prisma.doctorWorkingHours.findMany({
+      where: {
+        organizationId: params.organizationId,
+        doctorId: params.doctorId,
+        dayOfWeek,
+      },
+      orderBy: { startMinute: 'asc' },
+    }),
+    prisma.doctorTimeOff.findMany({
+      where: {
+        organizationId: params.organizationId,
+        doctorId: params.doctorId,
+        startsAt: { lt: dayEndUtc },
+        endsAt: { gt: dayStartUtc },
+      },
+    }),
+    prisma.appointment.findMany({
+      where: {
+        organizationId: params.organizationId,
+        doctorId: params.doctorId,
+        status: {
+          notIn: [AppointmentStatus.CANCELLED, AppointmentStatus.NO_SHOW],
+        },
+        scheduledAt: { lt: dayEndUtc },
+        endsAt: { gt: dayStartUtc },
+      },
+      select: {
+        scheduledAt: true,
+        endsAt: true,
+        status: true,
+      },
+    }),
+  ]);
+
+  const slots = computeAvailableSlots({
+    date: params.date,
+    timezone,
+    workingHours,
+    timeOff,
+    appointments,
+    slotMinutes: params.slotMinutes,
+    durationMinutes: params.durationMinutes,
+    now: nowDate,
+  });
+
+  return {
+    date: params.date,
+    timezone,
+    durationMinutes: params.durationMinutes,
+    slots,
+  };
 };

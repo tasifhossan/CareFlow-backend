@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DateTime } from 'luxon';
 
 const ISO_DATE_TIME_REGEX =
   /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})?)?$/;
@@ -123,3 +124,52 @@ export const getTimeOffQuerySchema = z
       message: 'to must be on or after from',
     }
   );
+
+const DATE_ONLY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const parseQueryInt = (val: unknown): unknown => {
+  if (val === undefined || val === '') return undefined;
+  if (typeof val === 'number') return val;
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) {
+    return Number(val.trim());
+  }
+  return val;
+};
+
+export const getAvailabilityQuerySchema = z.object({
+  date: z
+    .string({ message: 'date is required (YYYY-MM-DD)' })
+    .trim()
+    .refine(
+      (val) =>
+        DATE_ONLY_REGEX.test(val) &&
+        DateTime.fromFormat(val, 'yyyy-MM-dd', { zone: 'utc' }).isValid,
+      { message: 'date must be a valid YYYY-MM-DD calendar date' }
+    ),
+  durationMinutes: z.preprocess(
+    parseQueryInt,
+    z
+      .number({ message: 'durationMinutes must be an integer' })
+      .int('durationMinutes must be an integer')
+      .min(5, 'durationMinutes must be between 5 and 240')
+      .max(240, 'durationMinutes must be between 5 and 240')
+      .refine((n) => n % 5 === 0, {
+        message: 'durationMinutes must be a multiple of 5',
+      })
+      .default(30)
+  ),
+  slotMinutes: z.preprocess(
+    parseQueryInt,
+    z
+      .number({ message: 'slotMinutes must be an integer' })
+      .int('slotMinutes must be an integer')
+      .min(5, 'slotMinutes must be between 5 and 60')
+      .max(60, 'slotMinutes must be between 5 and 60')
+      .refine((n) => n % 5 === 0, {
+        message: 'slotMinutes must be a multiple of 5',
+      })
+      .default(15)
+  ),
+});
+
+export type GetAvailabilityQueryInput = z.infer<typeof getAvailabilityQuerySchema>;

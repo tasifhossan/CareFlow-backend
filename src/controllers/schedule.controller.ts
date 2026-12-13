@@ -3,6 +3,7 @@ import {
   putWorkingHoursSchema,
   createTimeOffSchema,
   getTimeOffQuerySchema,
+  getAvailabilityQuerySchema,
 } from '../validators/schedule.validator';
 import {
   replaceDoctorWorkingHours,
@@ -10,6 +11,7 @@ import {
   createDoctorTimeOff,
   getDoctorTimeOffs,
   deleteDoctorTimeOff,
+  getDoctorAvailability,
 } from '../services/schedule.service';
 import { parsePagination } from '../lib/pagination';
 
@@ -113,6 +115,32 @@ export const removeTimeOff = async (
     });
 
     res.status(204).send();
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAvailability = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const validatedQuery = getAvailabilityQuerySchema.parse({
+      date: req.query.date,
+      durationMinutes: req.query.durationMinutes,
+      slotMinutes: req.query.slotMinutes,
+    });
+
+    const result = await getDoctorAvailability({
+      organizationId: req.user!.organizationId,
+      doctorId: req.params.doctorId,
+      date: validatedQuery.date,
+      durationMinutes: validatedQuery.durationMinutes,
+      slotMinutes: validatedQuery.slotMinutes,
+    });
+
+    res.status(200).json(result);
   } catch (error) {
     next(error);
   }

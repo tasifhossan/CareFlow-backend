@@ -8,6 +8,7 @@ import {
   createTimeOff,
   getTimeOffs,
   removeTimeOff,
+  getAvailability,
 } from '../controllers/schedule.controller';
 
 const router = Router();
@@ -29,5 +30,8 @@ router.get(
   getTimeOffs
 );
 router.delete('/:doctorId/time-off/:timeOffId', authorize(Role.ORG_ADMIN), removeTimeOff);
+
+// Availability is accessible to all authenticated roles
+router.get('/:doctorId/availability', getAvailability);
 
 export default router;
