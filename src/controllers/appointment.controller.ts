@@ -1,7 +1,24 @@
 import { Request, Response, NextFunction } from 'express';
 import { Role } from '@prisma/client';
-import { createAppointmentSchema } from '../validators/appointment.validator';
-import { createAppointment } from '../services/appointment.service';
+import {
+  createAppointmentSchema,
+  listAppointmentsQuerySchema,
+  rescheduleAppointmentSchema,
+} from '../validators/appointment.validator';
+import {
+  createAppointment,
+  getAppointments,
+  getAppointmentById,
+  rescheduleAppointment,
+} from '../services/appointment.service';
+import { parsePagination } from '../lib/pagination';
+
+const nonEmptyQueryString = (value: unknown): string | undefined => {
+  if (typeof value === 'string' && value.trim().length > 0) {
+    return value.trim();
+  }
+  return undefined;
+};
 
 export const create = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
@@ -18,6 +35,72 @@ export const create = async (req: Request, res: Response, next: NextFunction): P
     });
 
     res.status(201).json(appointment);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getAll = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const pagination = parsePagination(req.query as Record<string, unknown>);
+    const validatedQuery = listAppointmentsQuerySchema.parse({
+      doctorId: nonEmptyQueryString(req.query.doctorId),
+      patientId: nonEmptyQueryString(req.query.patientId),
+      status: nonEmptyQueryString(req.query.status),
+      from: nonEmptyQueryString(req.query.from),
+      to: nonEmptyQueryString(req.query.to),
+    });
+
+    const result = await getAppointments({
+      organizationId: req.user!.organizationId,
+      userId: req.user!.userId,
+      role: req.user!.role as Role,
+      doctorId: validatedQuery.doctorId,
+      patientId: validatedQuery.patientId,
+      status: validatedQuery.status,
+      from: validatedQuery.from,
+      to: validatedQuery.to,
+      ...pagination,
+    });
+
+    res.status(200).json(result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const getById = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const appointment = await getAppointmentById({
+      organizationId: req.user!.organizationId,
+      userId: req.user!.userId,
+      role: req.user!.role as Role,
+      id: req.params.id,
+    });
+
+    res.status(200).json(appointment);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const reschedule = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const validated = rescheduleAppointmentSchema.parse(req.body);
+    const updated = await rescheduleAppointment({
+      organizationId: req.user!.organizationId,
+      userId: req.user!.userId,
+      role: req.user!.role as Role,
+      id: req.params.id,
+      scheduledAt: validated.scheduledAt,
+      durationMinutes: validated.durationMinutes,
+    });
+
+    res.status(200).json(updated);
   } catch (error) {
     next(error);
   }

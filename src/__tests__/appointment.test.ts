@@ -23,8 +23,11 @@ jest.mock('../lib/prisma', () => ({
       findMany: jest.fn(),
     },
     appointment: {
+      count: jest.fn(),
+      findFirst: jest.fn(),
       findMany: jest.fn(),
       create: jest.fn(),
+      update: jest.fn(),
     },
     auditLog: {
       create: jest.fn(),
@@ -558,6 +561,457 @@ describe('Appointment Booking Tests (POST /api/appointments)', () => {
           .send(payload);
         expect(res.status).toBe(400);
         expect(res.body.error.code).toBe('VALIDATION_ERROR');
+      }
+    });
+  });
+
+  describe('GET /api/appointments', () => {
+    const sampleAppointment = {
+      id: 'appt-10',
+      organizationId: orgId,
+      doctorId,
+      patientId,
+      scheduledAt: new Date(validScheduledAtIso),
+      endsAt: validEndsAt30,
+      durationMinutes: 30,
+      status: AppointmentStatus.SCHEDULED,
+      reason: 'Checkup',
+      doctor: {
+        id: doctorId,
+        specialization: 'Cardiology',
+        user: { id: doctorUserId, name: 'Dr. Gregory House' },
+      },
+      patient: {
+        id: patientId,
+        fullName: 'Jane Doe',
+      },
+    };
+
+    it('enforces role-based visibility: ORG_ADMIN/RECEPTIONIST/STAFF see whole org, DOCTOR sees own, PATIENT sees own', async () => {
+      (prisma.appointment.count as jest.Mock).mockResolvedValue(1);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([sampleAppointment]);
+
+      // ORG_ADMIN, RECEPTIONIST, STAFF -> scoped to organizationId only
+      for (const token of [adminToken, receptionistToken, staffToken]) {
+        jest.clearAllMocks();
+        (prisma.appointment.count as jest.Mock).mockResolvedValue(1);
+        (prisma.appointment.findMany as jest.Mock).mockResolvedValue([sampleAppointment]);
+
+        const res = await request(app)
+          .get('/api/appointments')
+          .set('Authorization', `Bearer ${token}`);
+
+        expect(res.status).toBe(200);
+        expect(res.body.data[0].doctor.user.name).toBe('Dr. Gregory House');
+        expect(res.body.data[0].patient.fullName).toBe('Jane Doe');
+        expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { organizationId: orgId },
+            orderBy: { scheduledAt: 'asc' },
+          })
+        );
+      }
+
+      // DOCTOR -> scoped to doctor.userId = req.user.userId
+      jest.clearAllMocks();
+      (prisma.appointment.count as jest.Mock).mockResolvedValue(1);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([sampleAppointment]);
+
+      const docRes = await request(app)
+        .get('/api/appointments')
+        .set('Authorization', `Bearer ${doctorToken}`);
+
+      expect(docRes.status).toBe(200);
+      expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: orgId,
+            doctor: { userId: doctorUserId },
+          },
+        })
+      );
+
+      // PATIENT -> scoped to patient.userId = req.user.userId
+      jest.clearAllMocks();
+      (prisma.appointment.count as jest.Mock).mockResolvedValue(1);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([sampleAppointment]);
+
+      const patRes = await request(app)
+        .get('/api/appointments')
+        .set('Authorization', `Bearer ${patientToken}`);
+
+      expect(patRes.status).toBe(200);
+      expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: orgId,
+            patient: { userId: patientUserId },
+          },
+        })
+      );
+    });
+
+    it('supports filters (?doctorId, ?patientId, ?status, ?from, ?to) and pagination meta', async () => {
+      (prisma.appointment.count as jest.Mock).mockResolvedValue(25);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([sampleAppointment]);
+
+      const fromIso = '2026-12-01T00:00:00.000Z';
+      const toIso = '2026-12-31T23:59:59.000Z';
+
+      const res = await request(app)
+        .get(
+          `/api/appointments?page=2&limit=10&doctorId=${doctorId}&patientId=${patientId}&status=SCHEDULED&from=${fromIso}&to=${toIso}`
+        )
+        .set('Authorization', `Bearer ${adminToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.data).toHaveLength(1);
+      expect(res.body.meta).toEqual({
+        page: 2,
+        limit: 10,
+        total: 25,
+      });
+      expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            organizationId: orgId,
+            doctorId,
+            patientId,
+            status: AppointmentStatus.SCHEDULED,
+            scheduledAt: {
+              gte: new Date(fromIso),
+              lte: new Date(toIso),
+            },
+          },
+          skip: 10,
+          take: 10,
+          orderBy: { scheduledAt: 'asc' },
+        })
+      );
+    });
+
+    it('returns 400 VALIDATION_ERROR on invalid status or date range query params', async () => {
+      const badStatusRes = await request(app)
+        .get('/api/appointments?status=UNKNOWN_STATUS')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(badStatusRes.status).toBe(400);
+      expect(badStatusRes.body.error.code).toBe('VALIDATION_ERROR');
+
+      const badRangeRes = await request(app)
+        .get('/api/appointments?from=2026-12-31T00:00:00Z&to=2026-12-01T00:00:00Z')
+        .set('Authorization', `Bearer ${adminToken}`);
+      expect(badRangeRes.status).toBe(400);
+      expect(badRangeRes.body.error.code).toBe('VALIDATION_ERROR');
+    });
+  });
+
+  describe('GET /api/appointments/:id', () => {
+    const sampleAppointment = {
+      id: 'appt-20',
+      organizationId: orgId,
+      doctorId,
+      patientId,
+      scheduledAt: new Date(validScheduledAtIso),
+      endsAt: validEndsAt30,
+      durationMinutes: 30,
+      status: AppointmentStatus.SCHEDULED,
+      doctor: {
+        id: doctorId,
+        specialization: 'Cardiology',
+        user: { id: doctorUserId, name: 'Dr. Gregory House' },
+      },
+      patient: {
+        id: patientId,
+        fullName: 'Jane Doe',
+      },
+    };
+
+    it('returns appointment with doctor & patient names and logs VIEW audit', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(sampleAppointment);
+      (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+      const res = await request(app)
+        .get('/api/appointments/appt-20')
+        .set('Authorization', `Bearer ${doctorToken}`);
+
+      expect(res.status).toBe(200);
+      expect(res.body.id).toBe('appt-20');
+      expect(res.body.doctor.user.name).toBe('Dr. Gregory House');
+      expect(res.body.patient.fullName).toBe('Jane Doe');
+      expect(prisma.appointment.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: 'appt-20',
+            organizationId: orgId,
+            doctor: { userId: doctorUserId },
+          },
+        })
+      );
+      expect(prisma.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            organizationId: orgId,
+            userId: doctorUserId,
+            action: 'VIEW',
+            resourceType: 'Appointment',
+            resourceId: 'appt-20',
+          }),
+        })
+      );
+    });
+
+    it('returns 404 (never 403) for invisible records (cross-tenant, other doctor, or other patient)', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(null);
+
+      // Cross-tenant
+      const otherOrgRes = await request(app)
+        .get('/api/appointments/appt-20')
+        .set('Authorization', `Bearer ${otherOrgAdminToken}`);
+      expect(otherOrgRes.status).toBe(404);
+      expect(otherOrgRes.body.error.code).toBe('NOT_FOUND');
+
+      // Another doctor
+      const otherDocRes = await request(app)
+        .get('/api/appointments/appt-other-doc')
+        .set('Authorization', `Bearer ${doctorToken}`);
+      expect(otherDocRes.status).toBe(404);
+      expect(otherDocRes.body.error.code).toBe('NOT_FOUND');
+
+      // Another patient
+      const otherPatRes = await request(app)
+        .get('/api/appointments/appt-other-pat')
+        .set('Authorization', `Bearer ${patientToken}`);
+      expect(otherPatRes.status).toBe(404);
+      expect(otherPatRes.body.error.code).toBe('NOT_FOUND');
+      expect(prisma.appointment.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            id: 'appt-other-pat',
+            organizationId: orgId,
+            patient: { userId: patientUserId },
+          },
+        })
+      );
+      expect(prisma.auditLog.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /api/appointments/:id/reschedule', () => {
+    const newSlotIso = futureLocalDay
+      .set({ hour: 10, minute: 0, second: 0, millisecond: 0 })
+      .toUTC()
+      .toISO()!;
+    const newEndsAt30 = new Date(new Date(newSlotIso).getTime() + 30 * 60_000);
+
+    const existingScheduledAppt = {
+      id: 'appt-30',
+      organizationId: orgId,
+      doctorId,
+      patientId,
+      scheduledAt: new Date(validScheduledAtIso),
+      endsAt: validEndsAt30,
+      durationMinutes: 30,
+      status: AppointmentStatus.SCHEDULED,
+      organization: { timezone: 'Asia/Dhaka' },
+    };
+
+    it('reschedules a SCHEDULED appointment to a new available slot and logs APPOINTMENT_RESCHEDULED (200)', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(existingScheduledAppt);
+      (prisma.doctorWorkingHours.findMany as jest.Mock).mockResolvedValue([
+        { dayOfWeek: futureDayOfWeek, startMinute: 540, endMinute: 720 },
+      ]);
+      (prisma.doctorTimeOff.findMany as jest.Mock).mockResolvedValue([]);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([]);
+
+      const updatedMock = {
+        ...existingScheduledAppt,
+        scheduledAt: new Date(newSlotIso),
+        endsAt: newEndsAt30,
+        doctor: {
+          id: doctorId,
+          specialization: 'Cardiology',
+          user: { id: doctorUserId, name: 'Dr. Gregory House' },
+        },
+        patient: { id: patientId, fullName: 'Jane Doe' },
+      };
+      (prisma.appointment.update as jest.Mock).mockResolvedValue(updatedMock);
+      (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/appointments/appt-30/reschedule')
+        .set('Authorization', `Bearer ${receptionistToken}`)
+        .send({ scheduledAt: newSlotIso });
+
+      expect(res.status).toBe(200);
+      expect(res.body.scheduledAt).toBe(newSlotIso);
+      expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: { not: 'appt-30' },
+          }),
+        })
+      );
+      expect(prisma.appointment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: 'appt-30' },
+          data: {
+            scheduledAt: new Date(newSlotIso),
+            endsAt: newEndsAt30,
+            durationMinutes: 30,
+          },
+        })
+      );
+      expect(prisma.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            action: 'APPOINTMENT_RESCHEDULED',
+            resourceType: 'Appointment',
+            resourceId: 'appt-30',
+          }),
+        })
+      );
+    });
+
+    it('allows rescheduling into its own old slot (e.g. changing duration) by excluding itself from the blocking set', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(existingScheduledAppt);
+      (prisma.doctorWorkingHours.findMany as jest.Mock).mockResolvedValue([
+        { dayOfWeek: futureDayOfWeek, startMinute: 540, endMinute: 720 },
+      ]);
+      (prisma.doctorTimeOff.findMany as jest.Mock).mockResolvedValue([]);
+      // Because prisma.appointment.findMany filters `id: { not: 'appt-30' }`,
+      // the appointment itself is NOT returned in the blocking set.
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([]);
+
+      const updatedMock = {
+        ...existingScheduledAppt,
+        scheduledAt: new Date(validScheduledAtIso),
+        endsAt: validEndsAt45,
+        durationMinutes: 45,
+        doctor: {
+          id: doctorId,
+          specialization: 'Cardiology',
+          user: { id: doctorUserId, name: 'Dr. House' },
+        },
+        patient: { id: patientId, fullName: 'Jane Doe' },
+      };
+      (prisma.appointment.update as jest.Mock).mockResolvedValue(updatedMock);
+      (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/appointments/appt-30/reschedule')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({ scheduledAt: validScheduledAtIso, durationMinutes: 45 });
+
+      expect(res.status).toBe(200);
+      expect(res.body.durationMinutes).toBe(45);
+      expect(prisma.appointment.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            id: 'appt-30',
+            organizationId: orgId,
+            patient: { userId: patientUserId },
+          },
+        })
+      );
+      expect(prisma.appointment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: { not: 'appt-30' },
+          }),
+        })
+      );
+      expect(prisma.appointment.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: {
+            scheduledAt: new Date(validScheduledAtIso),
+            endsAt: validEndsAt45,
+            durationMinutes: 45,
+          },
+        })
+      );
+    });
+
+    it('returns 409 INVALID_STATUS when attempting to reschedule a non-SCHEDULED appointment', async () => {
+      for (const nonScheduledStatus of [
+        AppointmentStatus.CHECKED_IN,
+        AppointmentStatus.IN_PROGRESS,
+        AppointmentStatus.COMPLETED,
+        AppointmentStatus.CANCELLED,
+        AppointmentStatus.NO_SHOW,
+      ]) {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue({
+          ...existingScheduledAppt,
+          status: nonScheduledStatus,
+        });
+
+        const res = await request(app)
+          .post('/api/appointments/appt-30/reschedule')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ scheduledAt: newSlotIso });
+
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('INVALID_STATUS');
+      }
+
+      expect(prisma.appointment.update).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 when appointment is invisible (cross-tenant or another patient)', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(null);
+
+      const res = await request(app)
+        .post('/api/appointments/appt-30/reschedule')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({ scheduledAt: newSlotIso });
+
+      expect(res.status).toBe(404);
+      expect(res.body.error.code).toBe('NOT_FOUND');
+    });
+
+    it('maps doctor and patient exclusion constraint 23P01 errors to 409 SLOT_TAKEN and PATIENT_DOUBLE_BOOKED', async () => {
+      (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(existingScheduledAppt);
+      (prisma.doctorWorkingHours.findMany as jest.Mock).mockResolvedValue([
+        { dayOfWeek: futureDayOfWeek, startMinute: 540, endMinute: 720 },
+      ]);
+      (prisma.doctorTimeOff.findMany as jest.Mock).mockResolvedValue([]);
+      (prisma.appointment.findMany as jest.Mock).mockResolvedValue([]);
+
+      // Doctor constraint
+      (prisma.appointment.update as jest.Mock).mockRejectedValueOnce(
+        new Prisma.PrismaClientUnknownRequestError(
+          'PostgresError { code: "23P01", message: "Appointment_no_overlapping_active_per_doctor" }',
+          { clientVersion: '5.22.0' }
+        )
+      );
+      const docConflictRes = await request(app)
+        .post('/api/appointments/appt-30/reschedule')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ scheduledAt: newSlotIso });
+      expect(docConflictRes.status).toBe(409);
+      expect(docConflictRes.body.error.code).toBe('SLOT_TAKEN');
+
+      // Patient constraint
+      (prisma.appointment.update as jest.Mock).mockRejectedValueOnce(
+        new Prisma.PrismaClientUnknownRequestError(
+          'PostgresError { code: "23P01", message: "Appointment_no_overlapping_active_per_patient" }',
+          { clientVersion: '5.22.0' }
+        )
+      );
+      const patConflictRes = await request(app)
+        .post('/api/appointments/appt-30/reschedule')
+        .set('Authorization', `Bearer ${adminToken}`)
+        .send({ scheduledAt: newSlotIso });
+      expect(patConflictRes.status).toBe(409);
+      expect(patConflictRes.body.error.code).toBe('PATIENT_DOUBLE_BOOKED');
+    });
+
+    it('returns 403 for DOCTOR and STAFF roles on reschedule', async () => {
+      for (const token of [doctorToken, staffToken]) {
+        const res = await request(app)
+          .post('/api/appointments/appt-30/reschedule')
+          .set('Authorization', `Bearer ${token}`)
+          .send({ scheduledAt: newSlotIso });
+        expect(res.status).toBe(403);
       }
     });
   });
