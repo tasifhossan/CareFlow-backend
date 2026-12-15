@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { createPatientSchema, updatePatientSchema } from '../validators/patient.validator';
 import {
   createPatient,
+  createMyPatientProfile,
   getPatients,
   getMyPatientProfile,
   getPatientById,
@@ -40,6 +41,24 @@ export const getAll = async (req: Request, res: Response, next: NextFunction): P
     });
 
     res.status(200).json(result);
+  } catch (error) {
+    next(error);
+  }
+};
+
+export const createMe = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+  try {
+    const validatedInput = createPatientSchema.parse(req.body);
+    const patient = await createMyPatientProfile({
+      organizationId: req.user!.organizationId,
+      userId: req.user!.userId,
+      fullName: validatedInput.fullName,
+      dateOfBirth: validatedInput.dateOfBirth,
+      phone: validatedInput.phone,
+      bloodGroup: validatedInput.bloodGroup,
+    });
+
+    res.status(201).json(patient);
   } catch (error) {
     next(error);
   }
