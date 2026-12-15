@@ -173,9 +173,10 @@ model Patient {
   @@index([organizationId])
 }
 
-// Double-booking guard: a PostgreSQL EXCLUDE USING gist constraint exists ONLY in raw SQL
-// migrations (using btree_gist) to prevent overlapping active appointments per doctor:
-// ("doctorId" WITH =, tsrange("scheduledAt", "endsAt") WITH &&) WHERE (status NOT IN ('CANCELLED', 'NO_SHOW')).
+// Double-booking guards: PostgreSQL EXCLUDE USING gist constraints exist ONLY in raw SQL
+// migrations (using btree_gist) to prevent overlapping active appointments:
+// 1. Appointment_no_overlapping_active_per_doctor: ("doctorId" WITH =, tsrange("scheduledAt", "endsAt") WITH &&) WHERE (status NOT IN ('CANCELLED', 'NO_SHOW'))
+// 2. Appointment_no_overlapping_active_per_patient: ("patientId" WITH =, tsrange("scheduledAt", "endsAt") WITH &&) WHERE (status NOT IN ('CANCELLED', 'NO_SHOW'))
 model Appointment {
   id              String            @id @default(cuid())
   organizationId  String
