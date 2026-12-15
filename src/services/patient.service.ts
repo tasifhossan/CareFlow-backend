@@ -129,6 +129,54 @@ export const getPatients = async (
   return buildPaginatedResponse(patients, total, params.page, params.limit);
 };
 
+export const createMyPatientProfile = async (params: CreatePatientParams) => {
+  try {
+    const patient = await prisma.patient.create({
+      data: {
+        organizationId: params.organizationId,
+        userId: params.userId,
+        fullName: params.fullName.trim(),
+        dateOfBirth: params.dateOfBirth,
+        phone: params.phone.trim(),
+        bloodGroup: params.bloodGroup ? params.bloodGroup.trim() : null,
+      },
+      include: {
+        user: {
+          select: patientUserSelect,
+        },
+      },
+    });
+
+    await logAudit({
+      organizationId: params.organizationId,
+      userId: params.userId,
+      action: 'PATIENT_PROFILE_CREATED',
+      resourceType: 'Patient',
+      resourceId: patient.id,
+      metadata: {
+        fullName: patient.fullName,
+      },
+    });
+
+    return patient;
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      const target = error.meta?.target;
+      const isUserIdConflict =
+        !target ||
+        (Array.isArray(target) ? target.includes('userId') : String(target).includes('userId'));
+      if (isUserIdConflict) {
+        throw new AppError(
+          'Patient profile already exists for this user',
+          409,
+          'PATIENT_PROFILE_EXISTS'
+        );
+      }
+    }
+    throw error;
+  }
+};
+
 export const getMyPatientProfile = async (params: GetMyPatientProfileParams) => {
   const patient = await prisma.patient.findFirst({
     where: {

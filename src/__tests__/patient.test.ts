@@ -1,6 +1,6 @@
 import request from 'supertest';
 import express, { Express } from 'express';
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import healthRouter from '../routes/health.routes';
 import authRouter from '../routes/auth.routes';
 import organizationRouter from '../routes/organization.routes';
@@ -346,6 +346,163 @@ describe('Patient CRUD Tests', () => {
         .get('/api/patients')
         .set('Authorization', `Bearer ${patientToken}`);
       expect(res.status).toBe(403);
+    });
+  });
+
+  describe('POST /api/patients/me', () => {
+    const validSelfPayload = {
+      fullName: 'Self Registered Patient',
+      dateOfBirth: '1992-08-20',
+      phone: '+1555666777',
+      bloodGroup: 'A+',
+    };
+
+    it('creates a patient profile linked to req.user.userId in caller org and logs PATIENT_PROFILE_CREATED (201)', async () => {
+      const mockCreated = {
+        id: 'patient-me-1',
+        userId: patientUserId,
+        organizationId: orgId,
+        fullName: 'Self Registered Patient',
+        dateOfBirth: new Date('1992-08-20'),
+        phone: '+1555666777',
+        bloodGroup: 'A+',
+        createdAt: new Date(),
+        user: {
+          id: patientUserId,
+          name: 'Self Patient',
+          email: 'patient@example.com',
+          role: Role.PATIENT,
+        },
+      };
+
+      (prisma.patient.create as jest.Mock).mockResolvedValue(mockCreated);
+      (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send(validSelfPayload);
+
+      expect(res.status).toBe(201);
+      expect(res.body.id).toBe('patient-me-1');
+      expect(res.body.userId).toBe(patientUserId);
+      expect(res.body.organizationId).toBe(orgId);
+      expect(prisma.patient.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: {
+            organizationId: orgId,
+            userId: patientUserId,
+            fullName: 'Self Registered Patient',
+            dateOfBirth: new Date('1992-08-20'),
+            phone: '+1555666777',
+            bloodGroup: 'A+',
+          },
+        })
+      );
+      expect(prisma.auditLog.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            organizationId: orgId,
+            userId: patientUserId,
+            action: 'PATIENT_PROFILE_CREATED',
+            resourceType: 'Patient',
+            resourceId: 'patient-me-1',
+          }),
+        })
+      );
+    });
+
+    it('returns 409 PATIENT_PROFILE_EXISTS when the user already has a patient profile (P2002 on userId)', async () => {
+      const p2002Error = new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+        code: 'P2002',
+        clientVersion: '5.22.0',
+        meta: { target: ['userId'] },
+      });
+
+      (prisma.patient.create as jest.Mock).mockRejectedValue(p2002Error);
+
+      const res = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send(validSelfPayload);
+
+      expect(res.status).toBe(409);
+      expect(res.body.error).toEqual({
+        message: 'Patient profile already exists for this user',
+        code: 'PATIENT_PROFILE_EXISTS',
+      });
+    });
+
+    it('returns 403 for non-PATIENT roles (ORG_ADMIN, DOCTOR, RECEPTIONIST, STAFF)', async () => {
+      for (const token of [adminToken, doctorToken, receptionistToken, staffToken]) {
+        const res = await request(app)
+          .post('/api/patients/me')
+          .set('Authorization', `Bearer ${token}`)
+          .send(validSelfPayload);
+        expect(res.status).toBe(403);
+      }
+      expect(prisma.patient.create).not.toHaveBeenCalled();
+    });
+
+    it('returns 401 when unauthenticated', async () => {
+      const res = await request(app).post('/api/patients/me').send(validSelfPayload);
+      expect(res.status).toBe(401);
+    });
+
+    it('returns 400 VALIDATION_ERROR for future dateOfBirth, invalid dateOfBirth, or missing fields', async () => {
+      const futureDate = new Date();
+      futureDate.setFullYear(futureDate.getFullYear() + 2);
+
+      const futureRes = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({
+          ...validSelfPayload,
+          dateOfBirth: futureDate.toISOString().split('T')[0],
+        });
+      expect(futureRes.status).toBe(400);
+      expect(futureRes.body.error.code).toBe('VALIDATION_ERROR');
+
+      const invalidDateRes = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({
+          ...validSelfPayload,
+          dateOfBirth: 'not-a-date',
+        });
+      expect(invalidDateRes.status).toBe(400);
+      expect(invalidDateRes.body.error.code).toBe('VALIDATION_ERROR');
+
+      const missingRes = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({ fullName: 'Only Name' });
+      expect(missingRes.status).toBe(400);
+      expect(missingRes.body.error.code).toBe('VALIDATION_ERROR');
+    });
+
+    it('ensures organizationId comes only from the token (rejects organizationId/userId in body via strict Zod)', async () => {
+      const resWithOrg = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({
+          ...validSelfPayload,
+          organizationId: otherOrgId,
+        });
+      expect(resWithOrg.status).toBe(400);
+      expect(resWithOrg.body.error.code).toBe('VALIDATION_ERROR');
+
+      const resWithUser = await request(app)
+        .post('/api/patients/me')
+        .set('Authorization', `Bearer ${patientToken}`)
+        .send({
+          ...validSelfPayload,
+          userId: 'someone-else',
+        });
+      expect(resWithUser.status).toBe(400);
+      expect(resWithUser.body.error.code).toBe('VALIDATION_ERROR');
+
+      expect(prisma.patient.create).not.toHaveBeenCalled();
     });
   });
 
