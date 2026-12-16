@@ -3,6 +3,7 @@ import express, { Express } from 'express';
 import { AppointmentStatus, Prisma, Role } from '@prisma/client';
 import { DateTime } from 'luxon';
 import appointmentRouter from '../routes/appointment.routes';
+import { computeAvailableSlots } from '../lib/availability';
 import { errorHandler } from '../middleware/errorHandler';
 import { prisma } from '../lib/prisma';
 import { signAccessToken } from '../lib/jwt';
@@ -28,6 +29,7 @@ jest.mock('../lib/prisma', () => ({
       findMany: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
     },
     auditLog: {
       create: jest.fn(),
@@ -1013,6 +1015,443 @@ describe('Appointment Booking Tests (POST /api/appointments)', () => {
           .send({ scheduledAt: newSlotIso });
         expect(res.status).toBe(403);
       }
+    });
+  });
+
+  describe('Appointment Status Transitions', () => {
+    const todayInDhaka = DateTime.now().setZone('Asia/Dhaka').startOf('day');
+    const todayScheduledAt = todayInDhaka
+      .set({ hour: 10, minute: 0, second: 0, millisecond: 0 })
+      .toUTC()
+      .toJSDate();
+    const pastScheduledAt = DateTime.now()
+      .setZone('Asia/Dhaka')
+      .minus({ hours: 2 })
+      .toUTC()
+      .toJSDate();
+    const futureScheduledAt = DateTime.now()
+      .setZone('Asia/Dhaka')
+      .plus({ days: 2 })
+      .toUTC()
+      .toJSDate();
+
+    const makeUpdatedRecord = (status: AppointmentStatus, extra: Record<string, unknown> = {}) => ({
+      id: 'appt-status-1',
+      organizationId: orgId,
+      doctorId,
+      patientId,
+      scheduledAt: todayScheduledAt,
+      endsAt: new Date(todayScheduledAt.getTime() + 30 * 60_000),
+      durationMinutes: 30,
+      status,
+      checkedInAt: null,
+      startedAt: null,
+      completedAt: null,
+      doctor: {
+        id: doctorId,
+        specialization: 'Cardiology',
+        user: { id: doctorUserId, name: 'Dr. Gregory House' },
+      },
+      patient: { id: patientId, fullName: 'Jane Doe' },
+      ...extra,
+    });
+
+    describe('POST /api/appointments/:id/check-in', () => {
+      it('allows ORG_ADMIN, RECEPTIONIST, STAFF to check in a SCHEDULED appointment on its local date (200)', async () => {
+        for (const token of [adminToken, receptionistToken, staffToken]) {
+          jest.clearAllMocks();
+          (prisma.appointment.findFirst as jest.Mock)
+            .mockResolvedValueOnce({
+              id: 'appt-status-1',
+              status: AppointmentStatus.SCHEDULED,
+              scheduledAt: todayScheduledAt,
+              organization: { timezone: 'Asia/Dhaka' },
+            })
+            .mockResolvedValueOnce(
+              makeUpdatedRecord(AppointmentStatus.CHECKED_IN, { checkedInAt: new Date() })
+            );
+          (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+          (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/check-in')
+            .set('Authorization', `Bearer ${token}`);
+
+          expect(res.status).toBe(200);
+          expect(res.body.status).toBe(AppointmentStatus.CHECKED_IN);
+          expect(res.body.checkedInAt).toBeTruthy();
+          expect(prisma.appointment.updateMany).toHaveBeenCalledWith({
+            where: {
+              id: 'appt-status-1',
+              organizationId: orgId,
+              status: AppointmentStatus.SCHEDULED,
+            },
+            data: expect.objectContaining({
+              status: AppointmentStatus.CHECKED_IN,
+              checkedInAt: expect.any(Date),
+            }),
+          });
+          expect(prisma.auditLog.create).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                action: 'APPOINTMENT_CHECKED_IN',
+                resourceType: 'Appointment',
+                resourceId: 'appt-status-1',
+              }),
+            })
+          );
+        }
+      });
+
+      it('returns 409 NOT_TODAY if appointment is not on today local date in org timezone', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue({
+          id: 'appt-status-1',
+          status: AppointmentStatus.SCHEDULED,
+          scheduledAt: futureScheduledAt,
+          organization: { timezone: 'Asia/Dhaka' },
+        });
+
+        const res = await request(app)
+          .post('/api/appointments/appt-status-1/check-in')
+          .set('Authorization', `Bearer ${receptionistToken}`);
+
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('NOT_TODAY');
+        expect(prisma.appointment.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('returns 403 for DOCTOR and PATIENT roles', async () => {
+        for (const token of [doctorToken, patientToken]) {
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/check-in')
+            .set('Authorization', `Bearer ${token}`);
+          expect(res.status).toBe(403);
+        }
+      });
+    });
+
+    describe('POST /api/appointments/:id/start', () => {
+      it('allows DOCTOR (own) and ORG_ADMIN to start a CHECKED_IN appointment (200)', async () => {
+        for (const [token, expectedWhere] of [
+          [
+            doctorToken,
+            { id: 'appt-status-1', organizationId: orgId, doctor: { userId: doctorUserId } },
+          ],
+          [adminToken, { id: 'appt-status-1', organizationId: orgId }],
+        ] as const) {
+          jest.clearAllMocks();
+          (prisma.appointment.findFirst as jest.Mock)
+            .mockResolvedValueOnce({
+              id: 'appt-status-1',
+              status: AppointmentStatus.CHECKED_IN,
+              scheduledAt: todayScheduledAt,
+              organization: { timezone: 'Asia/Dhaka' },
+            })
+            .mockResolvedValueOnce(
+              makeUpdatedRecord(AppointmentStatus.IN_PROGRESS, { startedAt: new Date() })
+            );
+          (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+          (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/start')
+            .set('Authorization', `Bearer ${token}`);
+
+          expect(res.status).toBe(200);
+          expect(res.body.status).toBe(AppointmentStatus.IN_PROGRESS);
+          expect(res.body.startedAt).toBeTruthy();
+          expect(prisma.appointment.findFirst).toHaveBeenNthCalledWith(
+            1,
+            expect.objectContaining({ where: expectedWhere })
+          );
+          expect(prisma.auditLog.create).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                action: 'APPOINTMENT_STARTED',
+                resourceId: 'appt-status-1',
+              }),
+            })
+          );
+        }
+      });
+
+      it('returns 404 when DOCTOR acts on another doctor appointment', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(null);
+
+        const res = await request(app)
+          .post('/api/appointments/appt-other-doc/start')
+          .set('Authorization', `Bearer ${doctorToken}`);
+
+        expect(res.status).toBe(404);
+        expect(res.body.error.code).toBe('NOT_FOUND');
+        expect(prisma.appointment.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('returns 403 for RECEPTIONIST, STAFF, and PATIENT roles', async () => {
+        for (const token of [receptionistToken, staffToken, patientToken]) {
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/start')
+            .set('Authorization', `Bearer ${token}`);
+          expect(res.status).toBe(403);
+        }
+      });
+    });
+
+    describe('POST /api/appointments/:id/complete', () => {
+      it('allows DOCTOR (own) and ORG_ADMIN to complete an IN_PROGRESS appointment (200)', async () => {
+        (prisma.appointment.findFirst as jest.Mock)
+          .mockResolvedValueOnce({
+            id: 'appt-status-1',
+            status: AppointmentStatus.IN_PROGRESS,
+            scheduledAt: todayScheduledAt,
+            organization: { timezone: 'Asia/Dhaka' },
+          })
+          .mockResolvedValueOnce(
+            makeUpdatedRecord(AppointmentStatus.COMPLETED, { completedAt: new Date() })
+          );
+        (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+        (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+        const res = await request(app)
+          .post('/api/appointments/appt-status-1/complete')
+          .set('Authorization', `Bearer ${doctorToken}`);
+
+        expect(res.status).toBe(200);
+        expect(res.body.status).toBe(AppointmentStatus.COMPLETED);
+        expect(res.body.completedAt).toBeTruthy();
+        expect(prisma.auditLog.create).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              action: 'APPOINTMENT_COMPLETED',
+              resourceId: 'appt-status-1',
+            }),
+          })
+        );
+      });
+
+      it('returns 404 when DOCTOR attempts to complete another doctor appointment', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(null);
+
+        const res = await request(app)
+          .post('/api/appointments/appt-other-doc/complete')
+          .set('Authorization', `Bearer ${doctorToken}`);
+
+        expect(res.status).toBe(404);
+        expect(res.body.error.code).toBe('NOT_FOUND');
+      });
+
+      it('returns 403 for RECEPTIONIST, STAFF, and PATIENT roles', async () => {
+        for (const token of [receptionistToken, staffToken, patientToken]) {
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/complete')
+            .set('Authorization', `Bearer ${token}`);
+          expect(res.status).toBe(403);
+        }
+      });
+    });
+
+    describe('POST /api/appointments/:id/no-show', () => {
+      it('allows ORG_ADMIN and RECEPTIONIST to mark SCHEDULED appointment as NO_SHOW after scheduledAt (200)', async () => {
+        for (const token of [adminToken, receptionistToken]) {
+          jest.clearAllMocks();
+          (prisma.appointment.findFirst as jest.Mock)
+            .mockResolvedValueOnce({
+              id: 'appt-status-1',
+              status: AppointmentStatus.SCHEDULED,
+              scheduledAt: pastScheduledAt,
+              organization: { timezone: 'Asia/Dhaka' },
+            })
+            .mockResolvedValueOnce(makeUpdatedRecord(AppointmentStatus.NO_SHOW));
+          (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+          (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/no-show')
+            .set('Authorization', `Bearer ${token}`);
+
+          expect(res.status).toBe(200);
+          expect(res.body.status).toBe(AppointmentStatus.NO_SHOW);
+          expect(prisma.auditLog.create).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                action: 'APPOINTMENT_NO_SHOW',
+                resourceId: 'appt-status-1',
+              }),
+            })
+          );
+        }
+      });
+
+      it('returns 409 TOO_EARLY if scheduledAt has not passed yet', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue({
+          id: 'appt-status-1',
+          status: AppointmentStatus.SCHEDULED,
+          scheduledAt: futureScheduledAt,
+          organization: { timezone: 'Asia/Dhaka' },
+        });
+
+        const res = await request(app)
+          .post('/api/appointments/appt-status-1/no-show')
+          .set('Authorization', `Bearer ${adminToken}`);
+
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('TOO_EARLY');
+        expect(prisma.appointment.updateMany).not.toHaveBeenCalled();
+      });
+
+      it('returns 403 for STAFF, DOCTOR, and PATIENT roles', async () => {
+        for (const token of [staffToken, doctorToken, patientToken]) {
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/no-show')
+            .set('Authorization', `Bearer ${token}`);
+          expect(res.status).toBe(403);
+        }
+      });
+    });
+
+    describe('POST /api/appointments/:id/cancel', () => {
+      it('allows ORG_ADMIN, RECEPTIONIST, and PATIENT (own) to cancel and frees the slot in availability (200)', async () => {
+        for (const token of [adminToken, receptionistToken, patientToken]) {
+          jest.clearAllMocks();
+          (prisma.appointment.findFirst as jest.Mock)
+            .mockResolvedValueOnce({
+              id: 'appt-status-1',
+              status: AppointmentStatus.SCHEDULED,
+              scheduledAt: futureScheduledAt,
+              organization: { timezone: 'Asia/Dhaka' },
+            })
+            .mockResolvedValueOnce(makeUpdatedRecord(AppointmentStatus.CANCELLED));
+          (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 1 });
+          (prisma.auditLog.create as jest.Mock).mockResolvedValue({});
+
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/cancel')
+            .set('Authorization', `Bearer ${token}`);
+
+          expect(res.status).toBe(200);
+          expect(res.body.status).toBe(AppointmentStatus.CANCELLED);
+          expect(prisma.auditLog.create).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                action: 'APPOINTMENT_CANCELLED',
+                resourceId: 'appt-status-1',
+              }),
+            })
+          );
+        }
+
+        // Verify cancelling frees the slot in the availability engine
+        const slotDate = futureLocalDay.toFormat('yyyy-MM-dd');
+        const workingHours = [{ dayOfWeek: futureDayOfWeek, startMinute: 540, endMinute: 600 }];
+        const beforeCancelSlots = computeAvailableSlots({
+          date: slotDate,
+          timezone: 'Asia/Dhaka',
+          workingHours,
+          timeOff: [],
+          appointments: [
+            {
+              scheduledAt: validScheduledAtIso,
+              endsAt: validEndsAt30,
+              status: AppointmentStatus.SCHEDULED,
+            },
+          ],
+          slotMinutes: 15,
+          durationMinutes: 30,
+          now: new Date(),
+        });
+        expect(beforeCancelSlots).not.toContain(validScheduledAtIso);
+
+        const afterCancelSlots = computeAvailableSlots({
+          date: slotDate,
+          timezone: 'Asia/Dhaka',
+          workingHours,
+          timeOff: [],
+          appointments: [
+            {
+              scheduledAt: validScheduledAtIso,
+              endsAt: validEndsAt30,
+              status: AppointmentStatus.CANCELLED,
+            },
+          ],
+          slotMinutes: 15,
+          durationMinutes: 30,
+          now: new Date(),
+        });
+        expect(afterCancelSlots).toContain(validScheduledAtIso);
+      });
+
+      it('returns 404 when PATIENT tries to cancel another patient appointment or cross-tenant', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValue(null);
+
+        const patRes = await request(app)
+          .post('/api/appointments/appt-other-pat/cancel')
+          .set('Authorization', `Bearer ${patientToken}`);
+        expect(patRes.status).toBe(404);
+        expect(patRes.body.error.code).toBe('NOT_FOUND');
+
+        const crossTenantRes = await request(app)
+          .post('/api/appointments/appt-status-1/cancel')
+          .set('Authorization', `Bearer ${otherOrgAdminToken}`);
+        expect(crossTenantRes.status).toBe(404);
+        expect(crossTenantRes.body.error.code).toBe('NOT_FOUND');
+      });
+
+      it('returns 403 for DOCTOR and STAFF roles', async () => {
+        for (const token of [doctorToken, staffToken]) {
+          const res = await request(app)
+            .post('/api/appointments/appt-status-1/cancel')
+            .set('Authorization', `Bearer ${token}`);
+          expect(res.status).toBe(403);
+        }
+      });
+    });
+
+    describe('Illegal transitions & atomic race guard', () => {
+      it('returns 409 INVALID_STATUS_TRANSITION for illegal status transitions', async () => {
+        // SCHEDULED -> IN_PROGRESS (skipped CHECKED_IN)
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValueOnce({
+          id: 'appt-status-1',
+          status: AppointmentStatus.SCHEDULED,
+          scheduledAt: todayScheduledAt,
+          organization: { timezone: 'Asia/Dhaka' },
+        });
+        const startFromScheduled = await request(app)
+          .post('/api/appointments/appt-status-1/start')
+          .set('Authorization', `Bearer ${doctorToken}`);
+        expect(startFromScheduled.status).toBe(409);
+        expect(startFromScheduled.body.error.code).toBe('INVALID_STATUS_TRANSITION');
+
+        // COMPLETED -> CANCELLED (terminal)
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValueOnce({
+          id: 'appt-status-1',
+          status: AppointmentStatus.COMPLETED,
+          scheduledAt: todayScheduledAt,
+          organization: { timezone: 'Asia/Dhaka' },
+        });
+        const cancelCompleted = await request(app)
+          .post('/api/appointments/appt-status-1/cancel')
+          .set('Authorization', `Bearer ${adminToken}`);
+        expect(cancelCompleted.status).toBe(409);
+        expect(cancelCompleted.body.error.code).toBe('INVALID_STATUS_TRANSITION');
+      });
+
+      it('returns 409 INVALID_STATUS_TRANSITION when atomic updateMany matches 0 rows (concurrent modification)', async () => {
+        (prisma.appointment.findFirst as jest.Mock).mockResolvedValueOnce({
+          id: 'appt-status-1',
+          status: AppointmentStatus.SCHEDULED,
+          scheduledAt: todayScheduledAt,
+          organization: { timezone: 'Asia/Dhaka' },
+        });
+        (prisma.appointment.updateMany as jest.Mock).mockResolvedValue({ count: 0 });
+
+        const res = await request(app)
+          .post('/api/appointments/appt-status-1/check-in')
+          .set('Authorization', `Bearer ${adminToken}`);
+
+        expect(res.status).toBe(409);
+        expect(res.body.error.code).toBe('INVALID_STATUS_TRANSITION');
+        expect(prisma.auditLog.create).not.toHaveBeenCalled();
+      });
     });
   });
 });

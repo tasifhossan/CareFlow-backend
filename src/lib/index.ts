@@ -4,3 +4,4 @@ export * from './jwt';
 export * from './pagination';
 export * from './audit';
 export * from './availability';
+export * from './appointmentStatus';

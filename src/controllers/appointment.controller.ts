@@ -10,6 +10,12 @@ import {
   getAppointments,
   getAppointmentById,
   rescheduleAppointment,
+  checkInAppointment,
+  startAppointment,
+  completeAppointment,
+  markAppointmentNoShow,
+  cancelAppointment,
+  TransitionAppointmentParams,
 } from '../services/appointment.service';
 import { parsePagination } from '../lib/pagination';
 
@@ -105,3 +111,26 @@ export const reschedule = async (
     next(error);
   }
 };
+
+const makeTransitionHandler =
+  (transitionFn: (params: TransitionAppointmentParams) => Promise<unknown>) =>
+  async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const updated = await transitionFn({
+        organizationId: req.user!.organizationId,
+        userId: req.user!.userId,
+        role: req.user!.role as Role,
+        id: req.params.id,
+      });
+
+      res.status(200).json(updated);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+export const checkIn = makeTransitionHandler(checkInAppointment);
+export const start = makeTransitionHandler(startAppointment);
+export const complete = makeTransitionHandler(completeAppointment);
+export const noShow = makeTransitionHandler(markAppointmentNoShow);
+export const cancel = makeTransitionHandler(cancelAppointment);

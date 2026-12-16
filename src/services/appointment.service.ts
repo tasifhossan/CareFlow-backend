@@ -3,6 +3,7 @@ import { DateTime } from 'luxon';
 import { prisma } from '../lib/prisma';
 import { logAudit } from '../lib/audit';
 import { computeAvailableSlots } from '../lib/availability';
+import { canTransition } from '../lib/appointmentStatus';
 import { buildPaginatedResponse, PaginatedResponse } from '../lib/pagination';
 import { AppError } from '../middleware/errorHandler';
 
@@ -69,6 +70,14 @@ export interface RescheduleAppointmentParams {
   id: string;
   scheduledAt: Date;
   durationMinutes?: number;
+  now?: Date;
+}
+
+export interface TransitionAppointmentParams {
+  organizationId: string;
+  userId: string;
+  role: Role;
+  id: string;
   now?: Date;
 }
 
@@ -449,3 +458,149 @@ export const rescheduleAppointment = async (params: RescheduleAppointmentParams)
 
   return updated;
 };
+
+interface TransitionSpec {
+  targetStatus: AppointmentStatus;
+  auditAction: string;
+  timestampField?: 'checkedInAt' | 'startedAt' | 'completedAt';
+  validate?: (ctx: { scheduledAt: Date; timezone: string; now: Date }) => void;
+}
+
+const transitionAppointmentStatus = async (
+  params: TransitionAppointmentParams,
+  spec: TransitionSpec
+) => {
+  const existing = await prisma.appointment.findFirst({
+    where: {
+      id: params.id,
+      ...buildVisibilityWhere(params.organizationId, params.userId, params.role),
+    },
+    select: {
+      id: true,
+      status: true,
+      scheduledAt: true,
+      organization: {
+        select: {
+          timezone: true,
+        },
+      },
+    },
+  });
+
+  if (!existing) {
+    throw new AppError('Appointment not found', 404, 'NOT_FOUND');
+  }
+
+  if (!canTransition(existing.status, spec.targetStatus)) {
+    throw new AppError(
+      `Cannot transition appointment from ${existing.status} to ${spec.targetStatus}`,
+      409,
+      'INVALID_STATUS_TRANSITION'
+    );
+  }
+
+  const nowDate = params.now ?? new Date();
+  if (spec.validate) {
+    spec.validate({
+      scheduledAt: existing.scheduledAt,
+      timezone: existing.organization.timezone,
+      now: nowDate,
+    });
+  }
+
+  const updateData: Prisma.AppointmentUpdateManyMutationInput = {
+    status: spec.targetStatus,
+    ...(spec.timestampField ? { [spec.timestampField]: nowDate } : {}),
+  };
+
+  // Atomic conditional update guarded by expected current status
+  const result = await prisma.appointment.updateMany({
+    where: {
+      id: existing.id,
+      organizationId: params.organizationId,
+      status: existing.status,
+    },
+    data: updateData,
+  });
+
+  if (result.count === 0) {
+    throw new AppError(
+      'Appointment status was modified concurrently',
+      409,
+      'INVALID_STATUS_TRANSITION'
+    );
+  }
+
+  const updated = await prisma.appointment.findFirst({
+    where: {
+      id: existing.id,
+      organizationId: params.organizationId,
+    },
+    include: appointmentInclude,
+  });
+
+  await logAudit({
+    organizationId: params.organizationId,
+    userId: params.userId,
+    action: spec.auditAction,
+    resourceType: 'Appointment',
+    resourceId: existing.id,
+    metadata: {
+      previousStatus: existing.status,
+      newStatus: spec.targetStatus,
+    },
+  });
+
+  return updated;
+};
+
+export const checkInAppointment = (params: TransitionAppointmentParams) =>
+  transitionAppointmentStatus(params, {
+    targetStatus: AppointmentStatus.CHECKED_IN,
+    auditAction: 'APPOINTMENT_CHECKED_IN',
+    timestampField: 'checkedInAt',
+    validate: ({ scheduledAt, timezone, now }) => {
+      const apptLocalDate = DateTime.fromJSDate(scheduledAt, { zone: timezone }).toFormat(
+        'yyyy-MM-dd'
+      );
+      const todayLocalDate = DateTime.fromJSDate(now, { zone: timezone }).toFormat('yyyy-MM-dd');
+      if (apptLocalDate !== todayLocalDate) {
+        throw new AppError('Check-in is only allowed on the appointment date', 409, 'NOT_TODAY');
+      }
+    },
+  });
+
+export const startAppointment = (params: TransitionAppointmentParams) =>
+  transitionAppointmentStatus(params, {
+    targetStatus: AppointmentStatus.IN_PROGRESS,
+    auditAction: 'APPOINTMENT_STARTED',
+    timestampField: 'startedAt',
+  });
+
+export const completeAppointment = (params: TransitionAppointmentParams) =>
+  transitionAppointmentStatus(params, {
+    targetStatus: AppointmentStatus.COMPLETED,
+    auditAction: 'APPOINTMENT_COMPLETED',
+    timestampField: 'completedAt',
+  });
+
+export const markAppointmentNoShow = (params: TransitionAppointmentParams) =>
+  transitionAppointmentStatus(params, {
+    targetStatus: AppointmentStatus.NO_SHOW,
+    auditAction: 'APPOINTMENT_NO_SHOW',
+    validate: ({ scheduledAt, now }) => {
+      if (now.getTime() <= scheduledAt.getTime()) {
+        throw new AppError(
+          'Cannot mark as no-show before the scheduled start time',
+          409,
+          'TOO_EARLY'
+        );
+      }
+    },
+  });
+
+export const cancelAppointment = (params: TransitionAppointmentParams) =>
+  transitionAppointmentStatus(params, {
+    targetStatus: AppointmentStatus.CANCELLED,
+    auditAction: 'APPOINTMENT_CANCELLED',
+  });
