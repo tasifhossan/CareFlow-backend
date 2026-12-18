@@ -42,16 +42,19 @@ model Organization {
   id        String   @id @default(cuid())
   name      String
   slug      String   @unique
+  timezone  String   @default("Asia/Dhaka")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  users            User[]
-  departments      Department[]
-  doctors          Doctor[]
-  patients         Patient[]
-  appointments     Appointment[]
-  medicalDocuments MedicalDocument[]
-  auditLogs        AuditLog[]
+  users              User[]
+  departments        Department[]
+  doctors            Doctor[]
+  doctorWorkingHours DoctorWorkingHours[]
+  doctorTimeOffs     DoctorTimeOff[]
+  patients           Patient[]
+  appointments       Appointment[]
+  medicalDocuments   MedicalDocument[]
+  auditLogs          AuditLog[]
 }
 
 model User {
@@ -109,13 +112,47 @@ model Doctor {
   specialization String
   createdAt      DateTime @default(now())
 
-  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  department   Department   @relation(fields: [departmentId], references: [id])
+  user         User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  department   Department           @relation(fields: [departmentId], references: [id])
+  workingHours DoctorWorkingHours[]
+  timeOffs     DoctorTimeOff[]
   appointments Appointment[]
 
   @@index([organizationId])
   @@index([departmentId])
+}
+
+model DoctorWorkingHours {
+  id             String   @id @default(cuid())
+  organizationId String
+  doctorId       String
+  dayOfWeek      Int // 0 = Sunday .. 6 = Saturday
+  startMinute    Int // Local wall-clock minutes from midnight in the org timezone
+  endMinute      Int
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  doctor       Doctor       @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([doctorId, dayOfWeek])
+}
+
+model DoctorTimeOff {
+  id             String   @id @default(cuid())
+  organizationId String
+  doctorId       String
+  startsAt       DateTime
+  endsAt         DateTime
+  reason         String?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  doctor       Doctor       @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+  @@index([doctorId, startsAt])
 }
 
 model Patient {
@@ -136,15 +173,23 @@ model Patient {
   @@index([organizationId])
 }
 
+// Double-booking guards: PostgreSQL EXCLUDE USING gist constraints exist ONLY in raw SQL
+// migrations (using btree_gist) to prevent overlapping active appointments:
+// 1. Appointment_no_overlapping_active_per_doctor: ("doctorId" WITH =, tsrange("scheduledAt", "endsAt") WITH &&) WHERE (status NOT IN ('CANCELLED', 'NO_SHOW'))
+// 2. Appointment_no_overlapping_active_per_patient: ("patientId" WITH =, tsrange("scheduledAt", "endsAt") WITH &&) WHERE (status NOT IN ('CANCELLED', 'NO_SHOW'))
 model Appointment {
   id              String            @id @default(cuid())
   organizationId  String
   patientId       String
   doctorId        String
   scheduledAt     DateTime
+  endsAt          DateTime
   durationMinutes Int
   status          AppointmentStatus
   reason          String?
+  checkedInAt     DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
@@ -155,6 +200,8 @@ model Appointment {
   @@index([organizationId])
   @@index([patientId])
   @@index([doctorId])
+  @@index([organizationId, scheduledAt])
+  @@index([doctorId, scheduledAt])
 }
 
 model MedicalDocument {

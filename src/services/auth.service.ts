@@ -5,14 +5,54 @@ import { signAccessToken, signRefreshToken, verifyRefreshToken } from '../lib/jw
 import { AppError } from '../middleware/errorHandler';
 import { LoginInput, LogoutInput, RefreshInput, RegisterInput } from '../validators/auth.validator';
 
-export const registerUser = async (input: RegisterInput) => {
-  const organizationExists = await prisma.organization.findUnique({
-    where: { id: input.organizationId },
-  });
+const resolveOrganizationIdForRegister = async (input: {
+  organizationId?: string;
+  organizationSlug?: string;
+}): Promise<string> => {
+  if (input.organizationId) {
+    const org = await prisma.organization.findUnique({
+      where: { id: input.organizationId },
+      select: { id: true },
+    });
+    if (!org) {
+      throw new AppError('Organization not found', 404, 'ORGANIZATION_NOT_FOUND');
+    }
+    return org.id;
+  }
 
-  if (!organizationExists) {
+  const normalizedSlug = input.organizationSlug!.toLowerCase().trim();
+  const org = await prisma.organization.findUnique({
+    where: { slug: normalizedSlug },
+    select: { id: true },
+  });
+  if (!org) {
     throw new AppError('Organization not found', 404, 'ORGANIZATION_NOT_FOUND');
   }
+  return org.id;
+};
+
+const resolveOrganizationIdForLogin = async (input: {
+  organizationId?: string;
+  organizationSlug?: string;
+}): Promise<string> => {
+  if (input.organizationId) {
+    return input.organizationId;
+  }
+
+  const normalizedSlug = input.organizationSlug!.toLowerCase().trim();
+  const org = await prisma.organization.findUnique({
+    where: { slug: normalizedSlug },
+    select: { id: true },
+  });
+  if (!org) {
+    // Return the same 401 as a wrong password so organization existence is not revealed
+    throw new AppError('Invalid email or password', 401, 'INVALID_CREDENTIALS');
+  }
+  return org.id;
+};
+
+export const registerUser = async (input: RegisterInput) => {
+  const organizationId = await resolveOrganizationIdForRegister(input);
 
   const hashedPassword = await hashPassword(input.password);
 
@@ -20,7 +60,7 @@ export const registerUser = async (input: RegisterInput) => {
     // Staff/admin accounts are created through authenticated endpoints, never through public register.
     const user = await prisma.user.create({
       data: {
-        organizationId: input.organizationId,
+        organizationId,
         email: input.email.toLowerCase().trim(),
         passwordHash: hashedPassword,
         name: input.name.trim(),
@@ -44,12 +84,13 @@ export const registerUser = async (input: RegisterInput) => {
 };
 
 export const loginUser = async (input: LoginInput) => {
+  const organizationId = await resolveOrganizationIdForLogin(input);
   const normalizedEmail = input.email.toLowerCase().trim();
 
   const user = await prisma.user.findUnique({
     where: {
       organizationId_email: {
-        organizationId: input.organizationId,
+        organizationId,
         email: normalizedEmail,
       },
     },

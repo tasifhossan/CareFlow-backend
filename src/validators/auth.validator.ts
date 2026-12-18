@@ -1,8 +1,22 @@
 import { z } from 'zod';
 
+const organizationIdentifierFields = {
+  organizationId: z.string().trim().min(1, 'Organization ID cannot be empty').optional(),
+  organizationSlug: z.string().trim().min(1, 'Organization slug cannot be empty').optional(),
+};
+
+const hasExactlyOneOrgIdentifier = (data: {
+  organizationId?: string;
+  organizationSlug?: string;
+}): boolean => Boolean(data.organizationId) !== Boolean(data.organizationSlug);
+
+const orgIdentifierError = {
+  message: 'Provide exactly one of organizationId or organizationSlug',
+};
+
 export const registerSchema = z
   .object({
-    organizationId: z.string().min(1, 'Organization ID is required'),
+    ...organizationIdentifierFields,
     email: z.string().email('Invalid email address'),
     password: z
       .string()
@@ -10,15 +24,19 @@ export const registerSchema = z
       .max(72, 'Password must be at most 72 characters long'),
     name: z.string().min(1, 'Name is required'),
   })
-  .strict();
+  .strict()
+  .refine(hasExactlyOneOrgIdentifier, orgIdentifierError);
 
 export type RegisterInput = z.infer<typeof registerSchema>;
 
-export const loginSchema = z.object({
-  organizationId: z.string().min(1, 'Organization ID is required'),
-  email: z.string().email('Invalid email address'),
-  password: z.string().min(1, 'Password is required'),
-});
+export const loginSchema = z
+  .object({
+    ...organizationIdentifierFields,
+    email: z.string().email('Invalid email address'),
+    password: z.string().min(1, 'Password is required'),
+  })
+  .strict()
+  .refine(hasExactlyOneOrgIdentifier, orgIdentifierError);
 
 export type LoginInput = z.infer<typeof loginSchema>;
 

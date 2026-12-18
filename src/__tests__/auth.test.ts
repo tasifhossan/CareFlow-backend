@@ -6,7 +6,7 @@ import authRouter from '../routes/auth.routes';
 import { errorHandler } from '../middleware/errorHandler';
 import { prisma } from '../lib/prisma';
 import { hashPassword, hashToken } from '../lib/hash';
-import { signAccessToken, signRefreshToken } from '../lib/jwt';
+import { signAccessToken, signRefreshToken, verifyAccessToken } from '../lib/jwt';
 
 // Mock Prisma client
 jest.mock('../lib/prisma', () => ({
@@ -139,6 +139,80 @@ describe('Authentication Flow Integration Tests', () => {
       expect(response.status).toBe(400);
       expect(response.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
+
+    it('should register a new user by organizationSlug (lowercased) with PATIENT role (201)', async () => {
+      (prisma.organization.findUnique as jest.Mock).mockResolvedValue({
+        id: mockOrgId,
+      });
+
+      const hashedPassword = await hashPassword(rawPassword);
+      (prisma.user.create as jest.Mock).mockResolvedValue({
+        id: mockUserId,
+        organizationId: mockOrgId,
+        email: mockEmail,
+        passwordHash: hashedPassword,
+        name: 'Jane Doe',
+        role: Role.PATIENT,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+
+      const response = await request(app).post('/api/auth/register').send({
+        organizationSlug: '  CareFlow-Hospital  ',
+        email: mockEmail,
+        password: rawPassword,
+        name: 'Jane Doe',
+      });
+
+      expect(response.status).toBe(201);
+      expect(prisma.organization.findUnique).toHaveBeenCalledWith({
+        where: { slug: 'careflow-hospital' },
+        select: { id: true },
+      });
+      expect(prisma.user.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          organizationId: mockOrgId,
+          role: Role.PATIENT,
+        }),
+      });
+    });
+
+    it('should return 404 ORGANIZATION_NOT_FOUND when registering with unknown organizationSlug', async () => {
+      (prisma.organization.findUnique as jest.Mock).mockResolvedValue(null);
+
+      const response = await request(app).post('/api/auth/register').send({
+        organizationSlug: 'nonexistent-clinic',
+        email: mockEmail,
+        password: rawPassword,
+        name: 'Jane Doe',
+      });
+
+      expect(response.status).toBe(404);
+      expect(response.body.error).toEqual({
+        message: 'Organization not found',
+        code: 'ORGANIZATION_NOT_FOUND',
+      });
+    });
+
+    it('should return 400 VALIDATION_ERROR when both or neither organizationId/organizationSlug are sent on register', async () => {
+      const bothRes = await request(app).post('/api/auth/register').send({
+        organizationId: mockOrgId,
+        organizationSlug: 'careflow-hospital',
+        email: mockEmail,
+        password: rawPassword,
+        name: 'Jane Doe',
+      });
+      expect(bothRes.status).toBe(400);
+      expect(bothRes.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+
+      const neitherRes = await request(app).post('/api/auth/register').send({
+        email: mockEmail,
+        password: rawPassword,
+        name: 'Jane Doe',
+      });
+      expect(neitherRes.status).toBe(400);
+      expect(neitherRes.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+    });
   });
 
   describe('POST /api/auth/login', () => {
@@ -195,6 +269,84 @@ describe('Authentication Flow Integration Tests', () => {
         message: 'Invalid email or password',
         code: 'INVALID_CREDENTIALS',
       });
+    });
+
+    it('should log in successfully by organizationSlug (lowercased) and embed organizationId in JWT (200)', async () => {
+      (prisma.organization.findUnique as jest.Mock).mockResolvedValue({
+        id: mockOrgId,
+      });
+
+      const hashedPassword = await hashPassword(rawPassword);
+      (prisma.user.findUnique as jest.Mock).mockResolvedValue({
+        id: mockUserId,
+        organizationId: mockOrgId,
+        email: mockEmail,
+        passwordHash: hashedPassword,
+        name: 'Dr. Sarah',
+        role: Role.DOCTOR,
+      });
+      (prisma.refreshToken.create as jest.Mock).mockResolvedValue({
+        id: 'token-id-2',
+        userId: mockUserId,
+        tokenHash: 'hashed-refresh-token',
+        expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+        createdAt: new Date(),
+        revokedAt: null,
+      });
+
+      const response = await request(app).post('/api/auth/login').send({
+        organizationSlug: '  CareFlow-Hospital  ',
+        email: mockEmail,
+        password: rawPassword,
+      });
+
+      expect(response.status).toBe(200);
+      expect(prisma.organization.findUnique).toHaveBeenCalledWith({
+        where: { slug: 'careflow-hospital' },
+        select: { id: true },
+      });
+      const decoded = verifyAccessToken(response.body.accessToken);
+      expect(decoded).toEqual(
+        expect.objectContaining({
+          userId: mockUserId,
+          organizationId: mockOrgId,
+          role: Role.DOCTOR,
+        })
+      );
+    });
+
+    it('should return the same 401 INVALID_CREDENTIALS for an unknown organizationSlug as for a wrong password', async () => {
+      (prisma.organization.findUnique as jest.Mock).mockResolvedValue(null);
+
+      const response = await request(app).post('/api/auth/login').send({
+        organizationSlug: 'unknown-clinic',
+        email: mockEmail,
+        password: rawPassword,
+      });
+
+      expect(response.status).toBe(401);
+      expect(response.body.error).toEqual({
+        message: 'Invalid email or password',
+        code: 'INVALID_CREDENTIALS',
+      });
+    });
+
+    it('should return 400 VALIDATION_ERROR when both or neither organizationId/organizationSlug are sent on login', async () => {
+      const bothRes = await request(app).post('/api/auth/login').send({
+        organizationId: mockOrgId,
+        organizationSlug: 'careflow-hospital',
+        email: mockEmail,
+        password: rawPassword,
+      });
+      expect(bothRes.status).toBe(400);
+      expect(bothRes.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
+
+      const neitherRes = await request(app).post('/api/auth/login').send({
+        email: mockEmail,
+        password: rawPassword,
+      });
+      expect(neitherRes.status).toBe(400);
+      expect(neitherRes.body.error).toHaveProperty('code', 'VALIDATION_ERROR');
     });
   });
 
