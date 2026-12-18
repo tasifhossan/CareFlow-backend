@@ -3,6 +3,16 @@
 CareFlow Backend API service built with **Express**, **Node.js**, and **TypeScript**.
 
 Frontend Repository: [CareFlow](https://github.com/tasifhossan/CareFlow)
+API Reference: [docs/API.md](./docs/API.md)
+
+## Features
+
+- **Multi-Tenant Organization Onboarding**: Public clinic onboarding (`POST /api/organizations/onboard`) with IANA timezone configuration (default `Asia/Dhaka`) and initial `ORG_ADMIN` provisioning.
+- **Authentication & RBAC**: JWT access tokens (`15m`) + rotating refresh tokens (`7d`), login and patient self-registration by `organizationId` or `organizationSlug`, and role-based access control (`SUPER_ADMIN`, `ORG_ADMIN`, `DOCTOR`, `RECEPTIONIST`, `STAFF`, `PATIENT`).
+- **Clinic Core CRUD**: Tenant-isolated management for Departments, Doctors, and Patients (walk-in creation and patient self-profile `/api/patients/me`), with paginated search and audit logging (`AuditLog`).
+- **Doctor Schedules & Availability Engine**: Weekly split-shift working hours, time-off ranges, and timezone-aware UTC slot computation (`GET /api/doctors/:doctorId/availability`).
+- **Appointments & Double-Booking Guards**: Booking, role-scoped listing, rescheduling, atomic lifecycle transitions (`check-in`, `start`, `complete`, `no-show`, `cancel`), and PostgreSQL `btree_gist` exclusion constraints preventing overlapping active appointments per doctor and per patient.
+- **Daily Patient Queue**: Org-timezone daily queue (`GET /api/queue/today`) with status counts, waiting durations, and next-patient lookup (`GET /api/queue/next`).
 
 ## Tech Stack
 
@@ -16,10 +26,11 @@ Frontend Repository: [CareFlow](https://github.com/tasifhossan/CareFlow)
 ```
 src/
 ├── controllers/    # Route request handlers
-├── lib/            # Helpers, utilities, and database connection clients
-├── middleware/     # Custom Express middlewares (auth, validation, error handling)
+├── lib/            # Helpers, availability engine, status transitions, Prisma client
+├── middleware/     # Auth, RBAC authorization, error handling
 ├── routes/         # Express API router definitions
 ├── services/       # Domain business logic
+├── validators/     # Strict Zod request/query schemas
 └── index.ts        # Express server entrypoint
 ```
 
